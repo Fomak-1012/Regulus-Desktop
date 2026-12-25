@@ -1,0 +1,150 @@
+#!/usr/bin/python3
+"""部署后的完整登录流程。在独立的 HOME、总线与合成器中安装、启动、重启外壳、注销和回退。
+
+  tests/stage            全部分段
+  tests/stage login      指定分段
+"""
+import json
+import os
+from pathlib import Path
+import re
+import subprocess as sp
+import sys
+import time
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from common import BASE as base, hypr, main, query, run as call, start, until
+
+SEGMENTS = ('login', 'safe')
+home, run = Path.home(), Path(os.environ['XDG_RUNTIME_DIR'])
+state = home / '.local/state/regulus'
+desk = run / 'regulus'
+styles = {home / '.config/gtk-4.0/gtk.css': desk / 'gtk4.css', home / '.config/gtk-3.0/gtk.css': desk / 'gtk3.css'}
+
+
+def release():
+    return Path(json.loads((state / 'installed.json').read_text())['release'])
+
+
+def plugins():
+    return {p['name'] for p in (query('plugin list') or [])}
+
+
+def layers():
+    return {l['namespace'] for m in query('layers').values() for level in m['levels'].values() for l in level}
+
+
+def shell():
+    return json.loads(call(release() / 'bin/quickshell', '-p', release() / 'shell', 'ipc', 'call', 'regulus', 'state'))
+
+
+ALL = {'regulus-glass', 'regulus-frame', 'regulus-gestures'}
+
+
+def owner(name):
+    """总线名称所属的进程号。"""
+    found = re.search(r'uint32 (\d+)', call('gdbus', 'call', '--session', '-d', 'org.freedesktop.DBus', '-o', '/org/freedesktop/DBus',
+                                            '-m', 'org.freedesktop.DBus.GetConnectionUnixProcessID', name, check=False))
+    return int(found[1]) if found else 0
+
+
+def login():
+    """安装后首次登录、外壳重启、注销清理与回退"""
+    rel = release()
+    until(lambda: plugins() == ALL, f'插件没有全部装载 {plugins()}')
+    until(lambda: {'regulus-glass-bar', 'regulus-glass-dock'} <= layers(), '外壳没有出现')
+    hypr('keyword', 'monitor', 'RG,2160x1350@60,0x0,1.5')
+    assert not hypr('configerrors'), hypr('configerrors')
+    info = until(shell, '外壳没有响应')
+    assert info['glass'] is True, '外壳没有启用折射玻璃'
+    # 合成器直接启动的程序也带有会话外观的环境
+    note = home / 'env'
+    hypr('dispatch', 'exec', f'/usr/bin/env > {note}')
+    env = dict(line.split('=', 1) for line in until(lambda: note.is_file() and note.read_text(), '快捷键启动的程序没有运行').splitlines() if '=' in line)
+    assert env['XDG_DATA_DIRS'].split(':')[:2] == [str(desk / 'share'), str(rel / 'share')], env['XDG_DATA_DIRS']
+    assert env['GTK_IM_MODULE'] == '' and env['QT_IM_MODULES'] == 'wayland;fcitx', '没有覆盖登录环境中的输入模块设置'
+    assert env['FCITX_CONFIG_HOME'] == str(desk / 'fcitx5') and env['FONTCONFIG_FILE'] == str(rel / 'look/fonts.conf')
+    for file, to in styles.items():
+        assert file.is_symlink() and Path(os.readlink(file)) == to
+        until(to.is_file, f'应用样式没有写入 {to}')
+    until((desk / 'fcitx5/conf/classicui.conf').is_file, '候选窗主题没有写入')
+    # 会话和外壳会分别异步应用初始外观。候选窗样式早于服务环境写入，
+    # 等末步的壁纸记录出现，并确认启动期间的环境发布已经停止，再模拟提前启动的门户。
+    note = desk / 'environment.json'
+    until(lambda: note.is_file() and (desk / 'lock').is_file(), '初始外观与服务环境未就绪')
+    look = lambda word: call('bash', '-c', f'. {rel}/look/env; {rel}/look/apply {word}')
+
+    def cleared():
+        look('off')
+        time.sleep(.4)
+        return not note.exists()
+
+    until(cleared, '初始外观仍在反复写入服务环境')
+    # 仅在前置条件满足后启动旧门户。后续必须由一次 auto 更换进程并实际接收文件请求。
+    early = start('/usr/libexec/xdg-desktop-portal', '--replace', XDG_DATA_DIRS='/usr/local/share:/usr/share')
+    until(lambda: owner('org.freedesktop.portal.Desktop') == early.pid, '门户没有启动')
+    assert not note.exists(), '模拟提前启动门户期间，外壳重新发布了环境'
+    look('auto')
+    until(lambda: early.poll() is not None, '旧的门户进程没有更换')
+    asked = sp.Popen([sys.executable, base / 'tests/files', '--ask', 'OpenFile', '{"title": "打开"}'], stdout=sp.PIPE, stderr=sp.DEVNULL, text=True)
+    until(lambda: any(c['class'] == 'org.regulus.desk' and c['title'].startswith('打开') for c in query('clients')), '文件请求没有交给本项目的面板', 10)
+    hypr('dispatch', 'closewindow', 'class:org.regulus.desk')
+    assert json.loads(asked.communicate(timeout=8)[0])['code'] == 1, '关闭面板没有按取消答复'
+    # 终端与外壳重启
+    call(rel / 'workflow/run', 'terminal')
+    call(rel / 'workflow/run', 'quick')
+    pair = lambda: {c['class'] for c in query('clients') if c['class'].startswith('org.regulus.')}
+    until(lambda: len(pair()) == 2, f'终端没有打开 {pair()}')
+    old = {c['pid'] for c in query('clients')}
+    call(rel / 'session', 'restart')
+    until(lambda: 'regulus-glass-dock' in layers(), '重启后外壳没有出现')
+    until(shell, '重启后外壳没有响应')
+    assert {c['pid'] for c in query('clients')} == old, '重启外壳影响了应用窗口'
+    assert (state / 'tries').read_text().strip() == '1'
+    # 输入法设置在会话中改动，注销后存回；外观一项不存回
+    (home / '.config/fcitx5').mkdir(parents=True, exist_ok=True)
+    (home / '.config/fcitx5/config').write_text('旧\n')
+    (desk / 'fcitx5/config').write_text('新\n')
+    hypr('dispatch', 'exit')
+    until(lambda: not (desk / 'gtk4.css').exists(), '注销后样式没有清理')
+    own = home / '.config/fcitx5'
+    until(lambda: (own / 'config').read_text() == '新\n', '输入法设置没有存回')
+    assert (own / 'config.before-regulus').read_text() == '旧\n' and not (own / 'conf/classicui.conf').exists()
+    until(lambda: not (state / 'tries').exists(), '正常注销没有清除计数')
+    # 回退后不留下链接与入口
+    call(base / 'regulus', 'apply')
+    call(base / 'regulus', 'rollback')
+    assert not (home / '.config/hypr/hyprland.conf').exists() and not any(os.path.lexists(f) for f in styles)
+    return f'三个插件与外壳就绪，环境与样式生效，文件请求由本项目的面板承接，重启外壳保留窗口，注销清理并存回设置，回退干净（外观 {"深色" if info.get("dark") else "浅色"}）'
+
+
+def safe():
+    """连续两次异常结束后不装载插件，桌面仍完整可用"""
+    rel = release()
+    until(lambda: plugins() == ALL and 'regulus-glass-dock' in layers(), '首次启动不完整')
+    until(shell, '外壳没有响应')
+    first = call('pgrep', '-f', f'{rel}/session start').split()
+    call('kill', *first, check=False)
+    call('pkill', '-f', f'python3 - {run}/hypr/', check=False)       # 进程表与宿主共享，只匹配本次运行目录
+    until(lambda: not call('pgrep', '-f', f'{rel}/session start', check=False), '首次启动脚本没有结束')
+    assert not (state / 'tries').exists(), '关机信号被误记为异常'
+    call(rel / 'bin/quickshell', '-p', rel / 'shell', 'kill')
+    for name in ALL:
+        hypr('plugin', 'unload', rel / f'bin/{name}.so')
+    until(lambda: not plugins(), '插件没有卸载')
+    (state / 'tries').write_text('2\n')
+    start(rel / 'session', 'start')
+    until(lambda: 'regulus-glass-dock' in layers(), '降级后外壳没有出现')
+    info = until(shell, '降级后外壳没有响应')
+    time.sleep(.6)
+    assert not plugins(), f'降级时仍装载了 {plugins()}'
+    assert not hypr('configerrors'), hypr('configerrors')
+    assert info['glass'] is False, '外壳仍按折射玻璃绘制'
+    until(lambda: shell()['history'] >= 1, '没有说明降级原因')
+    assert not (state / 'tries').exists(), '降级后没有重新计数'
+    return '第三次启动跳过全部插件，外壳、模糊与通知说明正常，下一次登录会再次尝试'
+
+
+if __name__ == '__main__':
+    sys.exit(main(__file__, SEGMENTS, {'login': login, 'safe': safe}, limit=80, REGULUS_CONFIG='installed'))

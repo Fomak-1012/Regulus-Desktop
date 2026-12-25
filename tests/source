@@ -1,0 +1,37 @@
+#!/usr/bin/python3
+"""无需桌面、系统服务和网络的源码检查。"""
+from pathlib import Path
+import re
+import subprocess
+
+root = Path(__file__).resolve().parents[1]
+files = subprocess.check_output(
+    ['git', 'ls-files', '-z', '--cached', '--others', '--exclude-standard'], cwd=root
+).decode().strip('\0').split('\0')
+errors = []
+for name in files:
+    path = root / name
+    if not path.is_file():
+        errors.append(f'文件缺失 {name}')
+        continue
+    if path.suffix == '.md':
+        for link in re.findall(r'\]\(([^)]+)\)', path.read_text()):
+            target = link.partition('#')[0]
+            if target and '://' not in target and not (path.parent / target).exists():
+                errors.append(f'{name} 找不到 {target}')
+    with path.open('rb') as f:
+        first = f.readline(128)
+    # guest.sh 仅在内核测试虚拟机中作为脚本载入。
+    if first.startswith(b'#!') and name != 'kernel/guest.sh' and not path.stat().st_mode & 0o111:
+        errors.append(f'脚本没有执行权限 {name}')
+    if first.startswith(b'#!') and b'bash' in first:
+        subprocess.run(['bash', '-n', path], check=True)
+    elif first.startswith(b'#!/bin/sh'):
+        subprocess.run(['sh', '-n', path], check=True)
+    elif path.suffix == '.py' or (first.startswith(b'#!') and b'python3' in first):
+        compile(path.read_bytes(), name, 'exec')
+
+if errors:
+    raise SystemExit('\n'.join(errors))
+subprocess.run([root / 'tests/keys'], check=True)
+print('通过  源码语法、执行权限和文档链接')

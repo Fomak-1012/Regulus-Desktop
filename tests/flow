@@ -1,0 +1,231 @@
+#!/usr/bin/python3
+"""连贯使用流程。全部操作来自真实指针与键盘，应用为本机已安装的真实程序，内容是合成样例。
+
+  tests/flow                   全部分段
+  tests/flow day windows       指定分段
+设置 REGULUS_SHOTS=目录 时保存每一步的截图。
+"""
+import os
+from pathlib import Path
+import signal
+import subprocess as sp
+import sys
+import time
+
+sys.dont_write_bytecode = True
+sys.path[:0] = [str(Path(__file__).resolve().parent)]
+from common import BASE, chinese, find, hypr, ime, keys, main, probe, put, query, run, shell, shot, start, state, until
+
+SEGMENTS = ('day', 'windows', 'writer')
+RUN = BASE / 'workflow/run'
+FILES, EDITOR = 'org.gnome.Nautilus', 'org.gnome.TextEditor'
+
+
+def front():
+    return query('activewindow').get('class')
+
+
+def expect(limit=3, **values):
+    return until(lambda: (now := state()) and all(now[k] == v for k, v in values.items()) and now, lambda: f'期望 {values}，实际 {state()}', limit)
+
+
+def bridge(text):
+    run(BASE / 'bridge.py', text)
+
+
+def shape(name):
+    c = find(name)
+    return c and (c['pid'], c['at'], c['size'])
+
+
+def scene():
+    """880×540 的真实文件管理器窗口，居中略偏上。"""
+    run('python3', BASE / 'tests/fixtures.py', Path.home() / '科研')
+    start('nautilus', Path.home() / '科研')
+    until(lambda: find(FILES), '文件管理器没有打开', 12)
+    a = 'address:' + find(FILES)['address']
+    hypr('--batch', f'dispatch resizewindowpixel exact 880 540,{a};dispatch movewindowpixel exact 280 146,{a}')
+    until(lambda: find(FILES)['size'] == [880, 540], '窗口尺寸没有生效')
+    time.sleep(1)
+
+
+def day():
+    shell({'dock': 'pin', 'top': 'pin', 'theme': 'light'})
+    ime()
+    scene()
+    note = Path.home() / '科研/记录.txt'
+    note.write_text('观测记录\n')
+    start('gnome-text-editor', '--standalone', note)
+    until(lambda: find(EDITOR), '文稿没有打开')
+    time.sleep(.6)
+    keys('k ctrl+end')
+    chinese()
+    keys('t shiyan', 'w 250', 'k space', 'w 150')
+    # 文件管理器：按钮最小化，从程序坞还原
+    x, y = find(FILES)['at']
+    keys(f'm {x + 200} {y + 520}', 'c', 'w 300')
+    until(lambda: front() == FILES, '点按没有切到文件管理器')
+    place = shape(FILES)
+    shot('01-files')
+    keys(f'm {x + find(FILES)["size"][0] - 72} {y + 26}', 'w 250', 'c', 'w 700')
+    expect(minimized=1)
+    until(lambda: front() == EDITOR, '最小化后焦点没有回到文稿')
+    shot('02-minimized')
+    # 默认收进应用图标，点图标还原。改为右侧缩略图后再验证一次
+    keys('m 455 858', 'w 250', 'c', 'w 800')
+    expect(minimized=0)
+    until(lambda: front() == FILES and shape(FILES) == place, lambda: f'点应用图标还原后位置改变：{shape(FILES)}，应为 {place}')
+    put('minIcon', False)
+    keys(f'm {x + find(FILES)["size"][0] - 72} {y + 26}', 'w 250', 'c', 'w 900')
+    expect(minimized=1)
+    keys('m 883 858', 'w 250', 'c', 'w 800')
+    expect(minimized=0)
+    put('minIcon', True)
+    until(lambda: front() == FILES and shape(FILES) == place, lambda: f'还原后位置改变：{shape(FILES)}，应为 {place}')
+    # 控制中心切到深色
+    keys('m 1260 15', 'w 120', 'c', 'w 700')
+    expect(center=1)
+    keys('m 1241 150', 'w 120', 'c', 'w 900')
+    expect(dark=True)
+    shot('03-center-dark')
+    keys('k esc', 'w 400')
+    expect(center=0)
+    until(lambda: front() == FILES, '收起控制中心后焦点没有归还')
+    # 聚焦搜索用拼音切换应用
+    chinese(False)
+    keys('k super+space', 'w 350', 't wenbenbianji', 'w 500')
+    shot('04-search')
+    keys('k enter')
+    until(lambda: front() == EDITOR, '聚焦搜索没有切到文本编辑')
+    expect(modal='')
+    # 快捷终端呼出与隐藏
+    keys('k super+grave')
+    until(lambda: front() == 'org.regulus.Quick', '快捷终端没有出现', 10)
+    time.sleep(.8)
+    quick = shape('org.regulus.Quick')
+    assert abs(quick[2][0] - 1267) <= 2 and abs(quick[2][1] - 396) <= 2, quick
+    shot('06-quick')
+    keys('k super+grave', 'w 500')
+    until(lambda: front() == EDITOR, '隐藏快捷终端后焦点没有归还')
+    # 回到文稿，继续中文输入
+    keys('m 455 858', 'w 250', 'c', 'w 500')
+    until(lambda: front() == FILES, '点按程序坞没有切到文件管理器')
+    keys('m 844 858', 'w 250', 'c', 'w 900')
+    until(lambda: front() == EDITOR, lambda: f'没有回到文稿，当前 {front()}')
+    chinese()
+    keys('k ctrl+end', 't jieguo', 'w 350')
+    shot('07-typing')
+    keys('k space', 'w 200', 'k ctrl+s', 'w 500')
+    until(lambda: note.read_text().rstrip().endswith('实验结果'), lambda: f'文稿内容不对：{note.read_text()!r}')
+    # 半程手势取消，菜单栏与程序坞各自隐藏
+    bridge('overview 0 begin')
+    bridge('overview .5 move')
+    until(lambda: abs(state()['overview'] - .5) < .02, '概览没有停在半程')
+    time.sleep(.5)
+    shot('08-half')
+    bridge('overview .5 cancel')
+    expect(overview=0, modal='')
+    keys('t hao', 'w 250', 'k space', 'w 200', 'k ctrl+s', 'w 400')
+    until(lambda: note.read_text().rstrip().endswith('实验结果好'), lambda: f'取消手势后输入没有回到文稿：{note.read_text()!r}')
+    keys('k super+b', 'w 500')
+    expect(top=0, dock=1)
+    shot('09-no-bar')
+    keys('k super+b', 'k super+d', 'w 500')
+    expect(top=1, dock=0)
+    shot('10-no-dock')
+    keys('k super+d', 'w 300')
+    expect(top=1, dock=1)
+    # 亮色文稿与深色终端并列
+    keys('m 1260 15', 'w 120', 'c', 'w 600', 'm 1241 150', 'c', 'w 700', 'k esc', 'w 400')
+    expect(dark=False)
+    put('terminal', 'original')
+    run(RUN, 'terminal')
+    until(lambda: find('org.regulus.Terminal'), '终端没有打开', 8)
+    a, b = ('address:' + find(n)['address'] for n in (EDITOR, 'org.regulus.Terminal'))
+    hypr('--batch', f'dispatch resizewindowpixel exact 700 560,{a};dispatch movewindowpixel exact 16 120,{a};dispatch resizewindowpixel exact 700 560,{b};dispatch movewindowpixel exact 724 120,{b}')
+    keys('t echo hello 0123', 'w 200', 'k enter', 'w 500')
+    shot('11-doc-terminal')
+    return '文件管理器最小化并从程序坞还原，控制中心切深色，拼音搜索切换应用，快捷终端呼出隐藏，回到文稿续写“实验结果好”并存盘，半程手势取消，两条栏各自隐藏'
+
+
+def zsh(pid, folder, depth=0):
+    """Ghostty 可能经 /bin/sh 启动 Zsh。只核对进程名与目录。"""
+    proc = Path('/proc') / str(pid)
+    if (proc / 'comm').read_text().strip() == 'zsh':
+        return (proc / 'cwd').resolve() == folder
+    return depth < 3 and any(zsh(child, folder, depth + 1) for f in (proc / 'task').glob('*/children') for child in f.read_text().split())
+
+
+def windows():
+    folder = Path.home() / '示例项目'
+    folder.mkdir()
+    os.chdir(folder)
+    proc = shell({'dock': 'pin'})
+    note = folder / '文稿.txt'
+    note.write_text('合成文稿\n')
+    start('gnome-text-editor', '--standalone', note)
+    until(lambda: find(EDITOR), '文稿没有打开')
+    time.sleep(.7)
+    page = shape(EDITOR)
+    pid = None
+    for _ in range(3):
+        run(RUN, 'quick')
+        until(lambda: front() == 'org.regulus.Quick', '快捷终端没有出现', 10)
+        now = shape('org.regulus.Quick')
+        assert pid in (None, now[0]) and abs(now[2][0] - 1267) <= 2 and abs(now[2][1] - 396) <= 2, (pid, now)
+        pid = now[0]
+        run(RUN, 'quick')
+        until(lambda: front() == EDITOR, '焦点没有回到文稿')
+        assert shape(EDITOR) == page, '文稿位置或尺寸改变'
+    run(RUN, 'quick')
+    until(lambda: front() == 'org.regulus.Quick', '快捷终端没有出现')
+    hypr('dispatch', 'closewindow', 'class:org.regulus.Quick')
+    until(lambda: not find('org.regulus.Quick'), '快捷终端没有关闭')
+    time.sleep(.3)
+    run(RUN, 'quick')
+    assert until(lambda: shape('org.regulus.Quick'), '没有重新创建快捷终端', 10)[0] != pid
+    run(RUN, 'quick')
+    os.kill(proc.pid, signal.SIGTERM)
+    proc.wait(6)
+    start('quickshell', '-p', BASE / 'shell')
+    until(lambda: 'regulus-glass-dock' in hypr('layers'), '外壳没有重新出现', 10)
+    until(lambda: shape(EDITOR) == page, '外壳重启后文稿位置改变', 6)
+    # 普通终端沿用 Zsh 与所在目录
+    hypr('dispatch', 'workspace', '3')
+    run(RUN, 'terminal')
+    window = until(lambda: find('org.regulus.Terminal'), '终端没有打开', 8)
+    until(lambda: zsh(window['pid'], folder), '终端没有进入项目目录')
+    return f'快捷终端 {now[2][0]}×{now[2][1]} 三轮复用同一进程，文稿不动，退出后重建，外壳重启后文稿不动，终端沿用 Zsh 与目录'
+
+
+def writer():
+    folder = Path.home() / '示例项目'
+    folder.mkdir()
+    os.chdir(folder)
+    shell({'dock': 'pin'})
+    ime()
+    doc = start(RUN, 'writer')
+    page = until(lambda: find('libreoffice-writer'), 'Writer 没有打开', 30)
+    until(lambda: front() == 'libreoffice-writer', 'Writer 没有焦点')
+    time.sleep(1.6)
+    chinese()
+    keys('t shiyan', 'w 500')
+    shot('writer')
+    keys('k space', 'w 400')
+    run(RUN, 'quick')
+    until(lambda: front() == 'org.regulus.Quick', '快捷终端没有出现', 10)
+    run(RUN, 'quick')
+    until(lambda: front() == 'libreoffice-writer', '焦点没有回到 Writer')
+    assert find('libreoffice-writer')['size'] == page['size'], 'Writer 尺寸改变'
+    # 复制正文核对输入结果，剪贴板属于隔离会话
+    chinese(False)
+    keys('k ctrl+a', 'w 150', 'k ctrl+c', 'w 300')
+    text = run('wl-paste', '--no-newline', check=False)
+    assert text.strip() == '实验', repr(text)
+    hypr('dispatch', 'closewindow', 'class:libreoffice-writer')
+    doc.terminate()
+    return f'私有 LibreOffice Writer {page["size"][0]}×{page["size"][1]} 输入“实验”，快捷终端往返后焦点与尺寸不变'
+
+
+if __name__ == '__main__':
+    sys.exit(main(__file__, SEGMENTS, globals(), REGULUS_OFFICE_BASE=os.getenv('REGULUS_OFFICE_BASE', '')))

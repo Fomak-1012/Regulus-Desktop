@@ -1,0 +1,86 @@
+#!/bin/bash
+# 独立的 Wayland、D-Bus、HOME 和运行目录。仅测试进程使用。
+set -eu
+base=$(cd "$(dirname "$0")/.."; pwd)
+if [ "${REGULUS_LAB:-}" != inside ]; then
+ umask 077
+ t=$(mktemp -d /tmp/rg.XXXXXXXX)
+ trap 'sleep .2; rm -rf --one-file-system -- "$t"' EXIT
+ mkdir "$t/home" "$t/run"
+ # 安装测试沿用常见的登录环境，由会话配置改为合成器显示候选窗
+ gtk= qt='wayland;fcitx'
+ [ "${REGULUS_CONFIG:-}" != installed ] || gtk=fcitx qt=fcitx
+ env -i PATH="$base/.build/runtime/bin:$base/.build/root/usr/bin:/usr/local/bin:/usr/bin:/bin" LANG=C.UTF-8 HOME="$t/home" USER="${REGULUS_USER:-$(id -un)}" XDG_RUNTIME_DIR="$t/run" REGULUS_TEST=1 REGULUS_LAB=inside REGULUS_HOME="$base" REGULUS_CONFIG="${REGULUS_CONFIG:-}" REGULUS_MODE="${REGULUS_MODE:-}" REGULUS_TRACE="${REGULUS_TRACE:-}" REGULUS_SHOTS="${REGULUS_SHOTS:-}" HYPRLAND_NO_SD_NOTIFY=1 HYPRLAND_NO_SD_VARS=1 HYPRLAND_NO_RT=1 HYPRLAND_NO_CRASHREPORTER=1 XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=Hyprland QT_QPA_PLATFORM=wayland GDK_BACKEND=wayland XMODIFIERS=@im=fcitx QT_IM_MODULE=fcitx GTK_IM_MODULE="$gtk" QT_IM_MODULES="$qt" GIO_USE_VFS=local NO_AT_BRIDGE=1 dbus-run-session -- "$base/tools/lab" "$@"
+ exit
+fi
+lib=$base/.build/root/usr/lib/x86_64-linux-gnu
+cd "$base"
+ulimit -c 0
+printf 'output HEADLESS-1 mode 2160x1350
+xwayland disable
+default_border none
+' >"$HOME/parent.conf"
+LD_PRELOAD=$base/.build/lab-host.so LD_LIBRARY_PATH="$lib" WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1 WLR_RENDERER=gles2 WLR_RENDER_DRM_DEVICE=/dev/dri/renderD128 WLR_LIBINPUT_NO_DEVICES=1 sway -c "$HOME/parent.conf" >"$HOME/parent.log" 2>&1 &
+wp=$!
+trap 'kill "$wp" 2>/dev/null || :; wait "$wp" || :' EXIT
+for i in {1..80}; do test -S "$XDG_RUNTIME_DIR/wayland-1" && break; sleep .05; done
+test -S "$XDG_RUNTIME_DIR/wayland-1" || { tail -30 "$HOME/parent.log"; exit 1; }
+
+conf=$HOME/hyprland.conf
+if [ "$REGULUS_CONFIG" = installed ]; then
+ test "$REGULUS_TEST" = 1
+ [[ $HOME == /tmp/rg.????????/home ]]
+ ./regulus apply
+ conf=$HOME/.config/hypr/hyprland.conf
+elif [ -n "$REGULUS_CONFIG" ]; then
+ sed "s|@ROOT@|$base|g; /^exec-once/d" "$REGULUS_CONFIG" >"$conf"
+else
+ printf 'monitor = ,preferred,auto,1.5\nmisc {\n disable_hyprland_logo = true\n disable_splash_rendering = true\n}\n' >"$conf"
+fi
+# 加载插件会让合成器重读配置，显示模式因此写进隔离副本，而不是临时下发。
+mode=${REGULUS_MODE:-2160x1350@60,0x0,1.5}
+[ "$REGULUS_CONFIG" = installed ] || printf '\nmonitor = RG,%s\n' "$mode" >>"$conf"
+# REGULUS_TRACE 指定文件时在调试器中运行，崩溃后写入调用栈
+trace=()
+[ -z "$REGULUS_TRACE" ] || trace=(gdb -q -batch -ex "set pagination off" -ex "handle SIGPIPE SIGUSR1 SIGCHLD nostop noprint" -ex run -ex "bt 24" -ex kill --args)
+# 从临时家目录启动，与登录后的会话一致。本脚本被强制结束时合成器随之退出，不留下孤立的测试会话
+WAYLAND_DISPLAY=wayland-1 setsid setpriv --pdeathsig KILL env -C "$HOME" "${trace[@]}" Hyprland -c "$conf" >"${REGULUS_TRACE:-$HOME/hypr.log}" 2>&1 &
+hp=$!
+export REGULUS_LAB_PID=$hp
+finish(){
+  hyprctl dispatch exit >/dev/null 2>&1 || :
+  sleep .35
+  kill -KILL -- "-$hp" 2>/dev/null || :
+  kill "$wp" 2>/dev/null || :
+  wait "$hp" "$wp" 2>/dev/null || :
+}
+trap finish EXIT
+export WAYLAND_DISPLAY=wayland-2
+for i in {1..120}; do
+ if test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" && compgen -G "$XDG_RUNTIME_DIR/hypr/*/.socket.sock" >/dev/null; then break; fi
+ kill -0 "$hp" 2>/dev/null || break
+ sleep .05
+done
+if ! test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"; then tail -35 "$HOME/hypr.log"; tail -6 "$HOME/parent.log"; ls "$XDG_RUNTIME_DIR"; exit 2; fi
+sigs=("$XDG_RUNTIME_DIR"/hypr/*/.socket.sock)
+active=${sigs[0]%/*}
+export HYPRLAND_INSTANCE_SIGNATURE=${active##*/}
+export XDG_DATA_DIRS="$base/.build/runtime/share:/usr/local/share:/usr/share"
+sleep .35
+hyprctl output create headless RG >/dev/null
+width=${mode%%x*}
+for attempt in {1..5}; do
+ sleep .2
+ hyprctl keyword monitor "RG,$mode" >/dev/null
+ sleep .3
+ hyprctl -j monitors | grep -q "\"width\": $width" && break
+done
+hyprctl dispatch workspace 1 >/dev/null
+hyprctl -j monitors | grep -q "\"width\": $width" || { hyprctl monitors all; tail -18 "$HOME/hypr.log"; exit 3; }
+dbus-update-activation-environment WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE GIO_USE_VFS XDG_DATA_DIRS
+export REGULUS_OFFICE_BASE="$(getent passwd "$(id -un)" | cut -d: -f6)/.local/opt/regulus-office"
+export REGULUS_INPUT="$base/.build/lab-input"
+"$REGULUS_INPUT" &
+for i in {1..60}; do test -p "$XDG_RUNTIME_DIR/input" && break; sleep .02; done
+hyprctl configerrors
+"$@"

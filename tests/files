@@ -1,0 +1,378 @@
+#!/usr/bin/python3
+"""打开与存储面板。请求来自真实的桌面门户与真实应用，按键与点按为真实输入，内容为合成样例。
+
+  tests/files              全部分段
+  tests/files save open    指定分段
+"""
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess as sp
+import sys
+import time
+
+sys.dont_write_bytecode = True
+sys.path[:0] = [str(Path(__file__).resolve().parent)]
+from common import BASE, SHELL, copy, find, hypr, keys, main, query, run, shell, shot, start, until
+
+SEGMENTS = ('save', 'full', 'open', 'absent')
+EDITOR = 'org.gnome.TextEditor'
+OWN = 'org.regulus.desk'
+
+
+def ask(kind, **options):
+    """经门户提出一次请求，返回进程。结果为一行 JSON。"""
+    return sp.Popen([sys.executable, __file__, '--ask', kind, json.dumps(options)], stdout=sp.PIPE, stderr=sp.DEVNULL, text=True)
+
+
+def request(kind, options):
+    from gi.repository import Gio, GLib
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    portal, path, loop = 'org.freedesktop.portal.Desktop', '/org/freedesktop/portal/desktop', GLib.MainLoop()
+    given = {}
+    for key, value in options.items():
+        if key in ('current_folder', 'current_file'):
+            given[key] = GLib.Variant('ay', os.fsencode(value) + b'\0')
+        elif key == 'files':
+            given[key] = GLib.Variant('aay', [os.fsencode(v) + b'\0' for v in value])
+        elif key == 'filters':
+            given[key] = GLib.Variant('a(sa(us))', [(n, [tuple(r) for r in rules]) for n, rules in value])
+        elif key == 'choices':
+            given[key] = GLib.Variant('a(ssa(ss)s)', [(a, b, [tuple(o) for o in c], d) for a, b, c, d in value])
+        elif key != 'quit':
+            given[key] = GLib.Variant('b' if isinstance(value, bool) else 's', value)
+
+    def answered(*signal):
+        code, results = signal[5].unpack()
+        print(json.dumps(dict(code=code, **results), ensure_ascii=False), flush=True)
+        loop.quit()
+    bus.signal_subscribe(portal, 'org.freedesktop.portal.Request', 'Response', None, None, Gio.DBusSignalFlags.NONE, answered)
+    handle = bus.call_sync(portal, path, 'org.freedesktop.portal.FileChooser', kind, GLib.Variant('(ssa{sv})', ('', options.get('title', ''), given)),
+                           None, Gio.DBusCallFlags.NONE, 8000, None).unpack()[0]
+    if options.get('quit'):
+        def leave():
+            bus.call_sync(portal, handle, 'org.freedesktop.portal.Request', 'Close', None, None, Gio.DBusCallFlags.NONE, 3000, None)
+            print(json.dumps(dict(code='closed')), flush=True)
+            loop.quit()
+        GLib.timeout_add(int(options['quit']), leave)
+    GLib.timeout_add_seconds(30, loop.quit)
+    loop.run()
+
+
+def panel(limit=6):
+    """面板窗口出现并已列出内容。"""
+    window = until(lambda: next((c for c in query('clients') if c['class'] == OWN and c['title'].startswith(('打开', '存储', '选取'))), None), '面板没有出现', limit)
+    until(lambda: query('activewindow').get('class') == OWN, '面板没有取得焦点')
+    time.sleep(.35)
+    return window
+
+
+def gone():
+    try:
+        until(lambda: not find(OWN), '面板没有关闭')
+    except AssertionError:
+        shot('files-stuck')  # 留下卡住时的画面
+        raise
+
+
+def turn(part, *steps):
+    """操作后等面板这一部分真的变化并停稳，不按固定时间猜。side 为边栏空白处，对话框出现时变暗；list 为文件列表；name 为名称栏。"""
+    x, y = find(OWN)['at']
+    a, b, c, d = {'side': (20, 300, 160, 500), 'list': (200, 130, 780, 460), 'name': (280, 15, 500, 45)}[part]
+    look = lambda: sp.run(['grim', '-t', 'ppm', '-g', f'{x + a},{y + b} {c - a}x{d - b}', '-'], capture_output=True, timeout=5, check=True).stdout
+    was = last = look()
+    keys(*steps)
+    def still():
+        nonlocal last
+        now, old = look(), last
+        last = now
+        return now == old != was
+    until(still, f'操作后画面没有变化：{steps}')
+
+
+def answer(proc):
+    out = proc.communicate(timeout=8)[0]
+    return json.loads(out)
+
+
+def names(result):
+    from urllib.parse import unquote, urlparse
+    return [Path(unquote(urlparse(u).path)).name for u in result['uris']]
+
+
+def fixtures():
+    folder = Path.home() / '科研'
+    run('python3', BASE / 'tests/fixtures.py', folder)
+    (folder / '记录.txt').write_text('旧内容\n')
+    return folder
+
+
+def saveas(folder, text):
+    """在真实编辑器中写好内容并打开另存面板。"""
+    draft = folder / '草稿.txt'
+    draft.write_text(text)
+    start('gnome-text-editor', '--standalone', draft)
+    until(lambda: find(EDITOR), '编辑器没有打开', 12)
+    time.sleep(1)
+    keys('k ctrl+shift+s')
+    window = panel()
+    assert window['size'][0] == 800 and window['at'][1] >= 34 and window['at'][1] + window['size'][1] <= 818, f'面板超出可用区域：{window["at"]} {window["size"]}'
+    return draft
+
+
+def rename(text):
+    """选中整个名称后输入。汉字经剪贴板粘贴，剪贴板属于隔离会话。"""
+    # 面板刚打开时可能还没开始处理按键，先看到取消选中再粘贴，免得两次粘贴读到同一份剪贴板
+    turn('name', 'k right')
+    copy(text)
+    keys('k ctrl+a', 'w 150')
+    turn('name', 'k ctrl+v')
+
+
+def save():
+    shell({'dock': 'pin'})
+    folder = fixtures()
+    old, second = folder / '记录.txt', folder / '记录 2.txt'
+    saveas(folder, '新内容\n')
+    shot('files-save')
+    # 重名：回车落在取消上，原文件不动，名称保留
+    rename('记录.txt')
+    turn('side', 'k enter')
+    shot('files-exists')
+    turn('side', 'k enter')
+    assert old.read_text() == '旧内容\n' and not second.exists() and find(OWN), '重名时按回车改动了文件'
+    # 名称仍在，再次确认后选择保留两者
+    turn('side', 'k enter')
+    keys('k left', 'k space', 'w 300')
+    gone()
+    until(second.exists, '没有存为副本')
+    until(lambda: second.read_text() == '新内容\n', '副本内容不对')
+    assert old.read_text() == '旧内容\n'
+    until(lambda: query('activewindow').get('class') == EDITOR, '存储后焦点没有回到编辑器')
+    # 明确选择替换
+    keys('w 300', 'k ctrl+shift+s')
+    panel()
+    rename('记录.txt')
+    turn('side', 'k enter')
+    keys('k left', 'k left', 'k space', 'w 300')
+    gone()
+    until(lambda: old.read_text() == '新内容\n', '明确替换后内容没有更新')
+    # 只读文件夹：说明原因，位置与名称保留，换到别处后照常存储
+    shut = folder / '只读'
+    shut.mkdir()
+    shut.chmod(0o555)
+    keys('w 300', 'k ctrl+shift+s')
+    panel()
+    rename('结果.txt')
+    keys('k ctrl+l', 'k ctrl+a', 'w 100')
+    copy(str(shut))
+    keys('k ctrl+v', 'w 200')
+    turn('list', 'k enter')
+    keys('k down', 'w 100')
+    shot('files-readonly')
+    box = find(OWN)
+    turn('side', f'm {box["at"][0] + 744} {box["at"][1] + 533}', 'w 150', 'c')
+    shot('files-refused')
+    assert not (shut / '结果.txt').exists() and find(OWN)
+    turn('side', 'k enter')
+    turn('list', 'k alt+up')
+    keys(f'm {box["at"][0] + 744} {box["at"][1] + 533}', 'w 100', 'c', 'w 300')
+    gone()
+    until(lambda: (folder / '结果.txt').read_text() == '新内容\n', '换位置后没有存储')
+    # 取消：没有新文件，编辑器内容不变
+    before = sorted(p.name for p in folder.iterdir())
+    keys('w 300', 'k ctrl+shift+s')
+    panel()
+    rename('不应出现.txt')
+    keys('k esc', 'w 300')
+    gone()
+    assert sorted(p.name for p in folder.iterdir()) == before
+    until(lambda: query('activewindow').get('class') == EDITOR, '取消后焦点没有回到编辑器')
+    return '重名时回车只会取消，原文件不变且名称保留；保留两者存为“记录 2.txt”；明确替换才覆盖；只读文件夹说明原因后可换位置；取消不留文件'
+
+
+def full():
+    disk = Path.home() / '小磁盘'
+    if not os.path.ismount(disk):
+        # 只在这个分段的独立挂载空间里准备一块 64 KB 的磁盘
+        disk.mkdir(exist_ok=True)
+        done = sp.run(['bwrap', '--dev-bind', '/', '/', '--size', '65536', '--tmpfs', str(disk), sys.executable, __file__, '--inside', 'full'], capture_output=True, text=True)
+        note = next((line for line in done.stdout.splitlines() if line.startswith('通过 ')), '')
+        assert note, done.stdout[-1500:] + done.stderr[-2500:]
+        return note[3:]
+    shell({'dock': 'pin'})
+    folder = fixtures()
+    text = '很长的内容 0123456789\n' * 9000
+    saveas(folder, text)
+    keys('k ctrl+l', 'k ctrl+a', 'w 100')
+    copy(str(disk))
+    keys('k ctrl+v', 'w 100', 'k enter', 'w 500')
+    box = find(OWN)
+    place = f'm {box["at"][0] + 744} {box["at"][1] + 533}'
+    keys(place, 'w 150', 'c', 'w 500')
+    shot('files-full')
+    assert not list(disk.iterdir()) and find(OWN), '空间不足时没有先提醒'
+    # 回车取消，仍停在面板。再次明确选择仍然存储，由应用报告失败并保留正文
+    keys('k enter', 'w 300')
+    assert find(OWN)
+    keys(place, 'c', 'w 500', 'k left', 'k space', 'w 300')
+    gone()
+    time.sleep(1.2)
+    shot('files-full-app')
+    kept = sum(p.stat().st_size for p in disk.iterdir())
+    assert kept < len(text.encode()), '合成的小磁盘没有限制住写入'
+    # 应用可能还在关闭错误提示，且大段选区的复制是异步的。只在隔离剪贴板仍是
+    # 前一步的路径或为空时重试，收到新内容后立即比对全文，不能用磁盘原稿代替。
+    got = ''
+    for _ in range(3):
+        keys('k esc', 'w 300')
+        box = until(lambda: (w := query('activewindow')) and w['class'] == EDITOR and w, '写入失败后没有回到编辑器')
+        keys(f'm {box["at"][0] + 300} {box["at"][1] + 300}', 'c', 'w 150', 'k ctrl+a', 'w 150', 'k ctrl+c')
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            time.sleep(.15)
+            got = run('wl-paste', '--no-newline', check=False)
+            if got and got != str(disk):
+                break
+        if got and got != str(disk):
+            break
+    assert got and got != str(disk), '编辑器没有更新隔离剪贴板，无法核对正文'
+    assert got.rstrip('\n') == text.rstrip('\n'), f'失败后正文没有保留，得到 {len(got)} 字'
+    return f'64 KiB 小磁盘先提醒，默认不存储，明确继续后写入失败，编辑器内 {len(text.splitlines())} 行正文完整保留'
+
+
+def open_():
+    shell({'dock': 'pin', 'theme': 'dark'})
+    folder = fixtures()
+    for i in (1, 2, 10):
+        (folder / f'第 {i} 次.log').write_text('合成\n')
+    (folder / '.隐藏.txt').write_text('')
+    here = dict(current_folder=str(folder))
+    # 多选、种类筛选、附加选项
+    got = ask('OpenFile', multiple=True, title='打开图表', accept_label='_Import', filters=[['Images', [[1, 'image/*']]], ['All Files', [[0, '*']]]],
+              choices=[['encoding', 'Encoding', [['auto', 'Automatically Detected'], ['utf8', 'Unicode (UTF-8)']], 'auto'], ['ro', 'Open files read-only', [], 'false']], **here)
+    window = panel()
+    a = window['at']
+    keys('k down', 'w 200')
+    shot('files-open-dark')
+    keys('t yptx', 'w 400', 'k enter', 'w 300')
+    gone()
+    r = answer(got)
+    assert r['code'] == 0 and names(r) == ['样品图像.png'] and r['choices'] == [['encoding', 'auto'], ['ro', 'false']] and r['current_filter'][0] == 'Images', r
+    # 切换格式后连选
+    got = ask('OpenFile', multiple=True, filters=[['Images', [[1, 'image/*']]], ['All Files', [[0, '*']]]], **here)
+    panel()
+    keys(f'm {a[0] + 510} {a[1] + 446}', 'w 100', 'c', 'w 400')
+    shot('files-format')
+    turn('list', 'k down', 'k enter')
+    keys(f'm {a[0] + 400} {a[1] + 93}', 'c', 'w 150', 't di', 'w 1000', 'k shift+down', 'k shift+down', 'w 300')
+    shot('files-many')
+    keys('k enter', 'w 300')
+    gone()
+    r = answer(got)
+    assert names(r) == ['第 1 次.log', '第 2 次.log', '第 10 次.log'] and r['current_filter'][0] == 'All Files', r
+    # 拼音搜索、空格预览、前往位置、返回上层停在原处
+    got = ask('OpenFile', **here)
+    panel()
+    keys('k ctrl+f', 't gpfx', 'w 400', 'k down', 'w 200', 'k space')
+    until(lambda: any(c['title'] == '光谱分析.pdf' for c in query('clients')), '空格没有打开预览')
+    time.sleep(.6)
+    shot('files-peek')
+    keys('k space', 'w 500')
+    until(lambda: query('activewindow')['title'] == '打开', '关闭预览后没有回到面板')
+    keys('k esc', 'w 300')
+    assert find(OWN), '有搜索文字时 Esc 应先清除文字'
+    keys('k ctrl+l', 'k ctrl+a', 't /nowhere', 'k enter', 'w 400')
+    shot('files-nowhere')
+    keys('k ctrl+a', 't ~/', 'k enter', 'w 500', 't ky', 'w 300', 'k enter', 'w 500', 'k alt+up', 'w 500', 'k enter', 'w 500')
+    keys(f'm {a[0] + 443} {a[1] + 26}', 'c', 'w 400')
+    shot('files-places')
+    keys('k esc', 'w 300', 'k ctrl+h', 'w 400', 't .', 'w 300', 'k enter', 'w 300')
+    gone()
+    r = answer(got)
+    assert names(r) == ['.隐藏.txt'], r
+    # 选取文件夹：不选时为当前文件夹；新建后进入
+    got = ask('OpenFile', directory=True, **here)
+    panel()
+    # 新建面板异步取得焦点，等遮罩到位后再输入，避免首几个字符丢失。
+    turn('side', 'k ctrl+shift+n')
+    keys('k ctrl+a', 't shuju', 'w 200')
+    shot('files-folder')
+    turn('side', 'k enter')
+    until((folder / 'shuju').is_dir, '没有创建完整名称的文件夹')
+    keys(f'm {a[0] + 744} {a[1] + 493}', 'c', 'w 300')
+    gone()
+    r = answer(got)
+    assert names(r) == ['shuju'] and (folder / 'shuju').is_dir(), r
+    # 一次存储多个文件，重名的自动加序号
+    (folder / 'shuju/图 1.png').write_text('')
+    got = ask('SaveFiles', files=['图 1.png', '图 2.png'], current_folder=str(folder / 'shuju'))
+    panel()
+    keys('k enter', 'w 300')
+    gone()
+    r = answer(got)
+    assert names(r) == ['图 2.png', '图 3.png'] or names(r) == ['图 2.png', '图 2 2.png'], r
+    # 应用撤回请求，面板随之关闭
+    got = ask('OpenFile', quit=1500, **here)
+    panel()
+    gone()
+    assert answer(got)['code'] == 'closed'
+    keys('w 200')
+    got = ask('OpenFile', **here)
+    panel()
+    hypr('dispatch', 'killactive')
+    gone()
+    assert answer(got)['code'] == 1
+    return '种类筛选、连选、拼音跳转与搜索、空格预览、前往位置、显示隐藏文件、新建文件夹、一次存多个文件，应用撤回与关闭窗口都按取消答复'
+
+
+def absent():
+    """外壳退出或停住时，应用仍能得到系统自带的对话框。"""
+    proc = shell({'dock': 'pin'})
+    folder = fixtures()
+    here = dict(current_folder=str(folder))
+    stock = lambda: next((c for c in query('clients') if 'portal' in c['class'].lower()), None)
+    got = ask('OpenFile', **here)
+    panel()
+    keys('k esc')
+    assert answer(got)['code'] == 1
+    # 外壳停住：三秒内没有确认，改用系统对话框
+    os.kill(proc.pid, signal.SIGSTOP)
+    begun = time.monotonic()
+    got = ask('OpenFile', **here)
+    until(stock, '外壳停住后没有转交', 8)
+    waited = time.monotonic() - begun
+    time.sleep(.6)
+    keys('k esc')
+    assert answer(got)['code'] in (1, 2)
+    os.kill(proc.pid, signal.SIGCONT)
+    time.sleep(.5)
+    got = ask('OpenFile', **here)
+    panel()
+    # 面板打开时外壳退出：请求按取消答复，不会一直等待
+    os.kill(proc.pid, signal.SIGTERM)
+    proc.wait(6)
+    assert answer(got)['code'] in (1, 2)
+    until(lambda: not stock(), '仍有旧窗口')
+    got = ask('SaveFile', current_name='新.txt', **here)
+    until(stock, '外壳退出后没有转交', 8)
+    time.sleep(.6)
+    shot('files-stock')
+    keys('k esc')
+    assert answer(got)['code'] in (1, 2)
+    # 外壳恢复后重新接管
+    start('quickshell', '-p', SHELL)
+    until(lambda: 'regulus-glass-dock' in hypr('layers'), '外壳没有重新出现', 10)
+    time.sleep(1.2)
+    got = ask('OpenFile', **here)
+    panel()
+    keys('k esc')
+    assert answer(got)['code'] == 1
+    return f'外壳停住 {waited:.1f} 秒后转交系统对话框，退出时未完成的请求按取消答复，缺席期间由系统对话框承接，恢复后重新接管'
+
+
+if __name__ == '__main__':
+    if sys.argv[1:2] == ['--ask']:
+        sys.exit(request(sys.argv[2], json.loads(sys.argv[3])))
+    sys.exit(main(__file__, SEGMENTS, dict(save=save, full=full, open=open_, absent=absent)))

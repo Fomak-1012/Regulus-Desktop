@@ -1,0 +1,51 @@
+#!/bin/bash
+# 锁屏外观、低电量、验证失败与解锁的隔离预览。
+# 认证目录在独立命名空间里换成合成内容，先一律拒绝，再一律放行，系统账户与真实会话都不参与。
+#   tests/lock [截图目录]
+set -eu
+root=$(cd "$(dirname "$0")/.."; pwd -P)
+if [ "${REGULUS_LAB:-}" != inside ]; then
+  out=$(mkdir -p "${1:-$root/.build/shots}"; cd "${1:-$root/.build/shots}"; pwd -P)
+  fail=0
+  for part in light dark; do "$root/tools/lab" "$root/tests/lock" "$out" "$part" >"$out/lock-$part.log" 2>&1 & eval "$part=\$!"; done
+  for part in light dark; do
+    if wait "${!part}"; then echo "通过  $(grep -a '^结果' "$out/lock-$part.log" | cut -d' ' -f2-)"; else fail=1; echo "未通过 $part"; grep -av 'ld.so' "$out/lock-$part.log" | tail -12; fi
+  done
+  exit $fail
+fi
+out=$1 part=$2 pam=$HOME/pam power=$HOME/power
+cd "$root"
+mkdir -p "$pam" "$power/BAT0" "$power/AC"
+touch "$pam/regulus-lab"
+# 失败延时与系统的密码验证相近。没有延时的话，回车键抬起会立刻清掉提示
+rule(){ printf 'auth optional pam_faildelay.so delay=500000\nauth required pam_%s.so\naccount required pam_permit.so\n' "$1" >"$pam/hyprlock"; cp "$pam/hyprlock" "$pam/su"; }
+charge(){ echo "$1" >"$power/BAT0/capacity"; echo "$2" >"$power/BAT0/status"; echo "$3" >"$power/AC/online"; }
+locked(){ hyprctl -j locked 2>/dev/null | grep -q true; }
+until_(){ local n=$1; shift; for ((i = 0; i < n; i++)); do "$@" && return 0; sleep .1; done; echo "等待超时：$*"; return 1; }
+shot(){ timeout 6 grim -o RG "$out/lock-$1.png"; }
+hold(){ bwrap --dev-bind / / --ro-bind "$pam" /etc/pam.d env REGULUS_LOCK_POWER="$power" REGULUS_LOCK_NAME=示例用户 ./session lock >"$HOME/lock.log" 2>&1 & keeper=$!; until_ 40 locked; sleep 1.2; }
+rule deny; hyprctl dismissnotify >/dev/null
+if [ $part = light ]; then charge 80 'Not charging' 1; look/apply light --paper shell/art/day.jpg; else charge 9 Discharging 0; look/apply dark --paper shell/art/night.jpg; fi
+# 底下放一个窗口，用来核对解锁后焦点原样归还
+python3 tests/fixtures.py "$HOME/科研" >/dev/null 2>&1
+( . look/env; exec nautilus "$HOME/科研" ) >/dev/null 2>&1 &
+until_ 60 bash -c 'hyprctl clients | grep -q "class: org.gnome.Nautilus"'; sleep .6
+before=$(hyprctl -j activewindow | grep '"address"')
+hold
+shot "$part"
+"$REGULUS_INPUT" "t abc" "w 150"; shot "$part-typing"
+"$REGULUS_INPUT" "k enter"; sleep 1.1; shot "$part-failed"
+locked || { echo '验证失败后不应解锁'; exit 1; }
+"$REGULUS_INPUT" "k super+enter" "w 200" "k super+space" "w 300"
+locked || { echo '快捷键不应离开锁屏'; exit 1; }
+sleep 2.4
+rule permit
+"$REGULUS_INPUT" "k esc" "w 60" "t abc" "k enter"
+until_ 40 bash -c '! hyprctl -j locked | grep -q true'
+wait "$keeper"
+sleep .3
+[ "$(hyprctl -j activewindow | grep '"address"')" = "$before" ] || { echo '解锁后焦点没有归还'; exit 1; }
+[ "$(hyprctl clients | grep -c 'class:')" = 1 ] || { echo '锁屏期间打开了窗口'; exit 1; }
+shot "$part-after"
+grep -aviE "ld.so|LOG" "$HOME/lock.log" | tail -5 || :
+echo "结果 $([ $part = light ] && echo 浅色壁纸 || echo 深色壁纸与低电量)：拒绝时保持锁定并提示，快捷键无法越过，放行后解锁并归还焦点"

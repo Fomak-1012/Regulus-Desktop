@@ -1,0 +1,240 @@
+#!/usr/bin/python3
+"""中文输入回归：候选窗位置、层级、点选、中英文切换，以及终端收到的原始字节。
+
+  tests/ime                    全部分段
+  tests/ime terminal editor    指定分段
+"""
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import time
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from common import BASE, changed, chinese, find, hypr, ime, keys, main, put, query, run, shell, shot, start, state, until
+
+SEGMENTS = ('terminal', 'bytes', 'editor', 'desktop', 'x11', 'legacy')
+HOME = Path.home()
+LOG = HOME / 'wayland.log'
+
+
+def ghostty(*command, name='org.regulus.Terminal', at=(260, 120), size=(800, 420), trace=False, **env):
+    args = ['ghostty', '--config-default-files=false', '--gtk-single-instance=false', f'--class={name}', '--font-family=JetBrainsMono Nerd Font',
+            '--font-family=Noto Sans CJK SC', '--font-size=12', '--confirm-close-surface=false', '--linux-cgroup=never', '-e', *command]
+    if trace:
+        args = ['sh', '-c', f'WAYLAND_DEBUG=1 exec "$@" 2>{LOG}', 'sh', *args]
+    proc = start(*args, SHELL='/usr/bin/zsh', **env)
+    c = until(lambda: find(name), '终端没有打开', 9)
+    a = 'address:' + c['address']
+    hypr('--batch', f'dispatch setfloating {a}; dispatch resizewindowpixel exact {size[0]} {size[1]},{a}; dispatch movewindowpixel exact {at[0]} {at[1]},{a}')
+    until(lambda: find(name)['at'] == list(at) and find(name)['size'] == list(size), '窗口没有就位')
+    time.sleep(.45)
+    return proc
+
+
+def caret():
+    """终端最近一次上报的光标位置，窗口内坐标。"""
+    hits = re.findall(r'set_cursor_rectangle\((-?\d+), (-?\d+), (\d+), (\d+)\)', LOG.read_text(errors='replace'))
+    return tuple(map(int, hits[-1]))
+
+
+def panel(text, at, area, name):
+    """输入拼音后截图，返回候选窗范围。at 为窗口左上角。"""
+    before = shot()
+    keys('t ' + text, 'w 420')
+    x, y, _, _ = caret()
+    after = shot(name)
+    box = changed(before, after, area(at[0] + x, at[1] + y))
+    assert box, f'{text} 没有出现候选窗，光标 {x},{y}'
+    assert not changed(before, after, (at[0] + x + 110, at[1] + y - 20, at[0] + x + 420, at[1] + y - 1)), f'{text} 候选窗盖住了正在输入的一行'
+    return (at[0] + x, at[1] + y), box
+
+
+def terminal():
+    """新窗口、连续选词、有输出之后、靠近屏幕底部"""
+    shell()
+    ime()
+    at = (260, 120)
+    ghostty('zsh', '-f', trace=True)
+    chinese()
+    below = lambda x, y: (x - 40, y + 4, min(1440, x + 620), y + 60)
+    seen = []
+    for step, text in enumerate(('guangpu', 'shiyan', 'jieguo')):
+        spot, box = panel(text, at, below, f'ime-terminal-{step}')
+        assert 0 <= box[0] - spot[0] <= 26 and 0 <= box[1] - spot[1] <= 14, f'{text} 光标 {spot} 候选窗 {box}'
+        seen.append(spot)
+        keys('k space', 'w 200', *(['k enter', 'w 350'] if step == 1 else []))
+    # 两个汉字占四格，执行后回到新的提示行
+    assert seen[1][0] - seen[0][0] == 32 and seen[1][1] == seen[0][1] and seen[2][1] - seen[0][1] == 46, f'位置没有更新 {seen}'
+    keys('k ctrl+c')
+    # 窗口移到屏幕底部并让光标落在最后一行，候选窗须整体位于文字上方
+    a = 'address:' + find('org.regulus.Terminal')['address']
+    hypr('dispatch', 'movewindowpixel', f'exact 260 470,{a}')
+    chinese(False)
+    keys('w 200', "t printf '%0.s\\n' $(seq 40)", 'k enter', 'w 400')
+    chinese()
+    spot, box = panel('ceshi', (260, 470), lambda x, y: (x - 40, y - 90, min(1440, x + 620), y - 22), 'ime-terminal-edge')
+    assert spot[1] > 850 and box[3] <= spot[1] - 21, f'底部没有避让 光标 {spot} 候选窗 {box}'
+    # 程序坞固定时，会压到它的候选窗也翻到上方；离得够远仍在下方
+    keys('k esc', 'w 150')
+    put('dock', 'pin')
+    until(lambda: json.loads(hypr('-j', 'monitors'))[0]['reserved'][3] > 60, '程序坞没有固定')
+    for y, name in ((368, 'dock'), (326, 'clear')):
+        hypr('dispatch', 'movewindowpixel', f'exact 260 {y},{a}')
+        time.sleep(.3)
+        above = name == 'dock'
+        spot, box = panel('ceshi', (260, y), lambda x, y: (x - 40, y - 90, x + 620, y - 24) if above else (x - 40, y + 4, x + 620, y + 60), 'ime-terminal-' + name)
+        assert box[3] - box[1] >= 28 and (box[3] <= spot[1] - 24 if above else box[1] >= spot[1] + 4), f'{name} 光标 {spot} 候选窗 {box}'
+        keys('k esc', 'w 150')
+    return f'新窗口首个拼音即在光标处，选词与换行后跟随 {[(x - 260, y - 120) for x, y in seen]}，底部翻到文字上方'
+
+
+def bytes_():
+    """四种键盘协议下，终端程序只收到文字本身"""
+    shell()
+    ime()
+    code = """import os,sys,termios,tty,time,select
+flags,log=sys.argv[1:]
+tty.setraw(0)
+if flags!='0': os.write(1,('\\x1b[>%su'%flags).encode())
+out=open(log,'wb',buffering=0); end=time.time()+20
+while time.time()<end:
+    if select.select([0],[],[],.1)[0]:
+        out.write(os.read(0,4096))
+"""
+    tool = HOME / 'raw.py'
+    tool.write_text(code)
+    seen = 0
+    for flags in ('0', '7', '15', '31'):
+        log, name = HOME / f'raw{flags}', f'org.regulus.Raw{flags}'
+        proc = ghostty('/usr/bin/python3', '-I', str(tool), flags, str(log), name=name, trace=True)
+        chinese()
+        keys('t guangpu', 'w 260', 'k space', 'w 160', 't shiyan', 'w 260', 'k 1', 'w 260')
+        got = log.read_bytes().decode()
+        assert got == '光谱实验', f'标志 {flags} 收到 {got!r}'
+        text = LOG.read_text(errors='replace')
+        seen += len(re.findall(r'wl_keyboard#\d+\.key\(\d+, \d+, 239, 0\)', text))
+        assert not re.findall(r'wl_keyboard#\d+\.key\(\d+, \d+, 239, 1\)', text)
+        proc.terminate()
+        until(lambda: not find(name), '终端没有关闭')
+    assert seen >= 8, f'只补发了 {seen} 次'
+    return f'标志 0、7、15、31 均只收到“光谱实验”，期间促使终端上报位置 {seen} 次'
+
+
+def editor():
+    """文档中选词、翻页、Shift 单击与组合键"""
+    shell()
+    ime()
+    doc = HOME / 'a.txt'
+    doc.write_text('')
+    start('gnome-text-editor', '--standalone', doc)
+    until(lambda: find('org.gnome.TextEditor'), '编辑器没有打开', 9)
+    time.sleep(.7)
+    chinese()
+    before = shot()
+    keys('t shiyan', 'w 400')
+    first = shot('ime-editor-1')
+    keys('k equal', 'w 250')
+    second = shot('ime-editor-2')
+    c = find('org.gnome.TextEditor')
+    area = (c['at'][0], c['at'][1] + 62, 1440, c['at'][1] + 140)          # 第一行文字下方
+    one, two = changed(before, first, area), changed(first, second, area)
+    assert one and one[3] - one[1] >= 28 and one[2] - one[0] > 300, f'候选窗范围不符 {one}'
+    assert two and two[3] - two[1] >= 10, f'翻页没有变化 {two}'
+    keys('k minus', 'w 200', 'k space', 'w 200', 'k shift', 'w 320')
+    assert run('fcitx5-remote', '-n') == 'keyboard-us', '单击 Shift 没有切换到英文'
+    keys('t abc', 'w 150', 'k shift+a', 'w 320')
+    assert run('fcitx5-remote', '-n') == 'keyboard-us', 'Shift 组合键误切换了中英文'
+    keys('k shift', 'w 320')
+    assert run('fcitx5-remote', '-n') == 'pinyin', '再次单击 Shift 没有回到中文'
+    keys('t jieguo', 'w 300', 'k space', 'w 200', 'k ctrl+s', 'w 100')
+    want = '实验abcA结果'
+    until(lambda: doc.read_text().strip() == want, lambda: f'文件内容 {doc.read_text()!r}')
+    return f'候选窗可前后翻页，保存内容“{want}”，Shift 单击切换、组合键不切换'
+
+
+def desktop():
+    """外壳自己的输入框：搜索栏上方显示候选窗并可点选，设置搜索"""
+    shell({'theme': 'dark'})
+    ime()
+    keys('k super+space', 'w 600')
+    until(lambda: state()['modal'] == 'launcher', '搜索栏没有打开')
+    chinese()
+    before = shot()
+    keys('t keyan', 'w 450')
+    after = shot('ime-launcher')
+    box = changed(before, after, (400, 222, 1200, 300))
+    assert box and box[3] - box[1] >= 28, f'候选窗被搜索栏遮住 {box}'
+    keys('m 508 246', 'w 200', 'c left', 'w 450')
+    now = state()
+    assert now['modal'] == 'launcher', '点选候选词时关闭了搜索栏'
+    row = changed(after, shot('ime-launcher-picked'), (400, 262, 1100, 420))
+    assert row, '点选后没有显示搜索结果'
+    keys('k esc', 'w 150', 'k esc', 'w 250')
+    keys('k super+comma', 'w 1100')
+    until(lambda: state()['settings'], '设置没有打开')
+    keys('k ctrl+f', 'w 150')
+    chinese()
+    keys('t liangdu', 'w 400')
+    shot('ime-settings')
+    keys('k space', 'w 350', 'k enter', 'w 400')
+    page = state()['page']
+    assert page == 'displays', f'搜索“亮度”没有进入显示器页面 {page}'
+    return '搜索栏上方完整显示候选窗，指针点选后保留搜索并给出结果，设置中搜索“亮度”到达显示器页面'
+
+
+def x11():
+    """XWayland 应用由输入法自己的窗口显示候选"""
+    note = HOME / 'display'
+    hypr('dispatch', 'exec', f'printenv DISPLAY > {note}')
+    display = until(lambda: note.is_file() and note.read_text().strip(), '没有 XWayland')
+    assert re.fullmatch(r':[1-9]\d*', display), f'拒绝使用宿主显示 {display}'
+    os.environ['DISPLAY'] = display
+    shell()
+    ime()
+    code = """import gi
+gi.require_version('Gtk','3.0')
+from gi.repository import Gtk
+from pathlib import Path
+win=Gtk.Window(title='合成数据',default_width=520,default_height=160); win.set_wmclass('RegulusInput','RegulusInput')
+entry=Gtk.Entry(valign=Gtk.Align.CENTER,margin=24); win.add(entry)
+entry.connect('activate',lambda e:(Path.home().joinpath('x11').write_text(e.get_text()),Gtk.main_quit()))
+win.show_all(); entry.grab_focus(); Gtk.main()
+"""
+    start(sys.executable, '-c', code, GDK_BACKEND='x11')
+    c = until(lambda: find('RegulusInput'), 'XWayland 窗口没有打开', 9)
+    assert c['xwayland']
+    time.sleep(.5)
+    chinese()
+    keys('t guangpu', 'w 450')
+    picks = [c for c in query('clients') if c['class'].startswith('fcitx') and c['size'][0] > 200]
+    shot('ime-x11')
+    assert len(picks) == 1 and picks[0]['at'][1] > c['at'][1], f'没有候选窗 {picks}'
+    keys('k space', 'w 200', 'k enter')
+    got = until(lambda: (HOME / 'x11').is_file() and (HOME / 'x11').read_text(), 'XWayland 应用没有收到文字')
+    assert got == '光谱', got
+    return 'GTK3 应用收到“光谱”，候选窗与原生应用使用同一套素材'
+
+
+def legacy():
+    """没有玻璃插件时的终端"""
+    shell(plugins=('frame',))
+    ime()
+    run(BASE / 'workflow/run', 'terminal')
+    c = until(lambda: find('org.regulus.Terminal'), '终端没有打开', 9)
+    env = Path(f"/proc/{c['pid']}/environ").read_bytes().split(b'\0')
+    assert b'GTK_IM_MODULE=fcitx' in env, '没有退回 Fcitx 模块'
+    time.sleep(.6)
+    chinese()
+    before = shot()
+    keys('t shiyan', 'w 400')
+    x, y = c['at']
+    box = changed(before, shot('ime-fallback'), (x, y, x + c['size'][0], y + c['size'][1]))
+    assert box and box[1] - y < 90, f'候选窗不在光标附近 {box}'
+    return '终端改用 Fcitx 模块，候选窗仍在光标处'
+
+
+if __name__ == '__main__':
+    sys.exit(main(__file__, SEGMENTS, {'terminal': terminal, 'bytes': bytes_, 'editor': editor, 'desktop': desktop, 'x11': x11, 'legacy': legacy}))

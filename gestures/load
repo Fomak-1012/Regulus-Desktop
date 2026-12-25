@@ -1,0 +1,59 @@
+#!/usr/bin/python3
+"""装载合成器插件。本机发行版、运行中的合成器与插件需逐项匹配，任何一项不符都跳过而不影响登录。"""
+import json
+import os
+from pathlib import Path
+import subprocess as sp
+import sys
+
+version = "0.53.3+ds-4"
+abi = "dd220efe7b1e292415bd0ea7161f63df9c95bfd3_aq_0.10_hu_0.11_hg_0.5_hc_0.1_hlg_0.6"
+titles = {"regulus-gestures": "手势", "regulus-glass": "玻璃", "regulus-frame": "窗口框架"}
+
+
+def check(*args):
+    return sp.check_output(args, text=True, timeout=5).strip()
+
+
+def loaded():
+    return {p["name"] for p in json.loads(check("/usr/bin/hyprctl", "-j", "plugin", "list"))}
+
+
+def main(args):
+    if not args:
+        raise SystemExit("用法 gestures/load --check 或 gestures/load /绝对路径/regulus-*.so …")
+    local = args == ["--check"]
+    if not local and not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        raise SystemExit("仅在独立的 Hyprland 会话加载插件")
+    package = check("dpkg-query", "-W", "-f=${Version}", "hyprland")
+    info = check("/usr/bin/Hyprland", "--version") if local else check("/usr/bin/hyprctl", "version")
+    if package != version or f"Version ABI string: {abi}" not in info.splitlines():
+        raise SystemExit("Hyprland 版本变化，跳过全部插件。玻璃改用普通模糊，保留原生横滑、键盘和边缘入口")
+    if local:
+        print("Hyprland ABI 匹配", package)
+        return 0
+    failed = 0
+    for item in args:
+        try:
+            plugin = Path(item).resolve(strict=True)
+            name = plugin.stem
+            if name not in titles or plugin.suffix != ".so" or any(c.isspace() for c in str(plugin)):
+                raise ValueError("文件名或路径不符合要求")
+            if plugin.stat().st_uid != os.getuid() or plugin.stat().st_mode & 0o022:
+                raise ValueError("文件必须由当前用户拥有，且不可由其他用户写入")
+            if name not in loaded():
+                result = check("/usr/bin/hyprctl", "plugin", "load", str(plugin))
+                if name not in loaded():
+                    raise ValueError(result)
+            print(f"Regulus {titles[name]}插件已加载")
+        except (OSError, sp.SubprocessError, ValueError, KeyError) as error:
+            failed += 1
+            print(f"{titles.get(Path(item).stem, item)}插件未加载，对应效果已降级。{error}", file=sys.stderr)
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except (OSError, sp.SubprocessError, ValueError, KeyError) as error:
+        raise SystemExit(f"插件已降级，检查合成器和插件。{error}")

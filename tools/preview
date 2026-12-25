@@ -1,0 +1,48 @@
+#!/usr/bin/python3
+"""在隔离会话中重新拍摄全部界面，内容为合成样例。
+
+  tools/preview            输出到 .build/shots
+  tools/preview --docs     另存一份到 docs/shots，并与改造前的同场景基准左右并排
+"""
+import os
+from pathlib import Path
+import subprocess as sp
+import sys
+
+BASE = Path(__file__).resolve().parents[1]
+OUT, BEFORE, DOCS = BASE / '.build/shots', BASE / '.build/before', BASE / 'docs/shots'
+
+
+def book():
+    from PIL import Image, ImageDraw, ImageFont
+    DOCS.mkdir(parents=True, exist_ok=True)
+    keep = dict(quality=92, subsampling=0, optimize=True)
+    for png in sorted(OUT.glob('*.png')):
+        Image.open(png).convert('RGB').save(DOCS / f'{png.stem}.jpg', **keep)
+    font = ImageFont.truetype('/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc', 40)
+    for old in sorted(BEFORE.glob('*.png')) if BEFORE.is_dir() else []:
+        new = OUT / old.name
+        if not new.is_file():
+            continue
+        pair = [Image.open(p).convert('RGB') for p in (old, new)]
+        assert pair[0].size == pair[1].size, f'{old.name} 两次尺寸不同'
+        w, h = pair[0].size
+        sheet = Image.new('RGB', (w * 2 + 24, h + 84), '#f4f5f7')
+        pen = ImageDraw.Draw(sheet)
+        for i, (image, text) in enumerate(zip(pair, ('改造前', '改造后'))):
+            x = i * (w + 24)
+            sheet.paste(image, (x, 84))
+            pen.text((x + 24, 14), text, font=font, fill='#1d1d1f')
+        sheet.save(DOCS / f'compare-{old.stem}.jpg', **keep)
+    print(f'已写入 {DOCS}，共 {len(list(DOCS.glob("*.jpg")))} 张')
+
+
+if __name__ == '__main__':
+    if sys.argv[1:] not in ([], ['--docs']):
+        sys.exit(__doc__.strip())
+    os.umask(0o077)
+    OUT.mkdir(parents=True, exist_ok=True)
+    code = sp.run([BASE / 'tests/shots', OUT]).returncode or sp.run([BASE / 'tests/lock', OUT]).returncode
+    if not code and sys.argv[1:]:
+        book()
+    sys.exit(code)

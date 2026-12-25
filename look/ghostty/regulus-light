@@ -1,0 +1,23 @@
+# Regulus 浅色终端。前景与 16 色在白底上均不低于 4.5:1（7 与 15 为浅灰底色用途）。
+background = #fcfdff
+foreground = #1d1d1f
+cursor-color = #3767d6
+cursor-text = #fcfdff
+selection-background = #cbdcfd
+selection-foreground = #1d1d1f
+palette = 0=#1d1d1f
+palette = 1=#c4281c
+palette = 2=#1a7f37
+palette = 3=#8a5a00
+palette = 4=#0a5fd6
+palette = 5=#9a3bb8
+palette = 6=#0b7285
+palette = 7=#d2d2d7
+palette = 8=#6e6e73
+palette = 9=#d70015
+palette = 10=#1f7a34
+palette = 11=#956200
+palette = 12=#0066d6
+palette = 13=#a340c0
+palette = 14=#007a8a
+palette = 15=#f5f5f7

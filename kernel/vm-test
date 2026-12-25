@@ -1,0 +1,147 @@
+#!/usr/bin/python3
+"""在同版 Ubuntu 内核的无盘、断网 QEMU 虚拟机中验证模块。宿主只打包和启动虚拟机。"""
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import subprocess as sp
+import sys
+import tempfile
+
+SOURCE = Path(__file__).resolve().parent
+BUILD = SOURCE.parent / '.build'
+VM = BUILD / 'kernel-vm'
+RELEASE = os.uname().release
+QEMU = 'qemu-system-x86_64'
+PACKAGES = ('qemu-system-x86 qemu-system-data qemu-system-common seabios libaio1t64 libfdt1 '
+            'libpmem1 librdmacm1t64 libslirp0 libdaxctl1 libndctl6').split()
+
+
+def extract(names, directory, download=False):
+    """只解包与本机可信 Ubuntu 索引匹配的 deb。默认只用已有缓存。"""
+    import apt
+    cache = apt.Cache()
+    for name in names:
+        version = cache[name].candidate
+        origins = [o for o in version.origins if o.archive != 'now'] if version else []
+        if not origins or not all(o.trusted and o.origin == 'Ubuntu' for o in origins):
+            sys.exit(f'缺少来源可核对的 Ubuntu 软件包 {name}')
+        def cached():
+            for folder in [VM / 'pkg', Path('/var/cache/apt/archives')]:
+                for path in folder.glob(name + '_*.deb'):
+                    if path.stat().st_size == version.size and hashlib.sha256(path.read_bytes()).hexdigest() == version.record['SHA256']:
+                        return path
+        deb = cached()
+        if not deb and download:
+            sp.run(['/usr/bin/apt-get', 'download', f'{name}={version.version}'], cwd=VM / 'pkg', check=True)
+            deb = cached()
+        if not deb:
+            sys.exit(f'未找到校验通过的 {name}={version.version}，请核对 APT 缓存和镜像读取权限')
+        sp.run(['dpkg-deb', '-x', deb, directory], check=True)
+
+
+def emulator(prepare):
+    env = {'PATH': '/usr/bin:/bin', 'HOME': str(VM), 'LANG': 'C.UTF-8'}
+    if binary := shutil.which(QEMU, path=env['PATH']):
+        return [binary], env
+    if prepare:
+        (VM / 'pkg').mkdir(exist_ok=True)
+        extract(PACKAGES, VM / 'root', download=True)
+    prefix = VM / 'root/usr'
+    binary = prefix / 'bin' / QEMU
+    if not binary.is_file():
+        sys.exit('缺少 QEMU。可运行 kernel/vm-test --prepare 下载到项目内')
+    libs = prefix / 'lib/x86_64-linux-gnu'
+    env.update(LD_LIBRARY_PATH=str(libs), QEMU_MODULE_DIR=str(libs / 'qemu'))
+    return [binary, '-L', prefix / 'share/qemu', '-bios', prefix / 'share/seabios/bios-256k.bin'], env
+
+
+def initramfs(work):
+    fs = work / 'fs'
+    fs.mkdir()
+    for folder in ('bin', 'dev', 'sys', 'proc', 'tmp', 'etc'):
+        (fs / folder).mkdir()
+    (fs / 'tmp').chmod(0o1777)
+    (fs / 'etc/passwd').write_text('tester:x:1000:1000:Guest:/:/bin/sh\n')
+    (fs / 'etc/group').write_text('tester:x:1000:\n')
+    (fs / 'etc/release').write_text(RELEASE + '\n')
+    shutil.copy('/usr/bin/busybox', fs / 'bin')
+    (fs / 'bin/sh').symlink_to('busybox')
+    shutil.copyfile(SOURCE / 'guest.sh', fs / 'test.sh')
+    module = BUILD / 'kernel' / RELEASE / 'regulus_frame.ko'
+    power = Path(sp.check_output(['modinfo', '-k', RELEASE, '-n', 'test_power'], text=True).strip())
+    for path in (module, power):
+        if sp.check_output(['modinfo', '-F', 'vermagic', path], text=True).split()[0] != RELEASE:
+            sys.exit(f'内核版本不符 {path.name}')
+    shutil.copyfile(module, fs / module.name)
+    if power.suffix == '.ko':
+        shutil.copyfile(power, fs / 'test_power.ko')
+    else:
+        with (fs / 'test_power.ko').open('wb') as f:
+            sp.run(['zstd', '-dc', power], stdout=f, check=True)
+    (fs / 'init').write_text("""#!/bin/sh
+export PATH=/bin REGULUS_GUEST=1
+/bin/busybox --install -s /bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+echo "来宾内核 $(uname -r)"
+if [ "$(uname -r)" = "$(cat /etc/release)" ] && sh -e /test.sh </dev/null; then
+    echo REGULUS_VM_OK
+else
+    echo REGULUS_VM_FAIL
+fi
+dmesg | grep -E 'Oops:|BUG:|WARNING: CPU:|Kernel panic' || true
+poweroff -f
+""")
+    (fs / 'init').chmod(0o755)
+    # 临时目录本身为 0700。来宾根目录及工具必须让普通用户可进入。
+    for path in [fs, fs / 'bin', fs / 'bin/busybox', fs / 'etc']:
+        path.chmod(0o755)
+    for path in (fs / 'etc').iterdir():
+        path.chmod(0o644)
+    archive = work / 'initramfs'
+    names = ['.'] + sorted(str(p.relative_to(fs)) for p in fs.rglob('*'))
+    with archive.open('wb') as f:
+        sp.run(['cpio', '--quiet', '-o', '-H', 'newc', '--owner=0:0'], cwd=fs, stdout=f,
+               input=('\n'.join(names) + '\n').encode(), check=True)
+    return archive
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--prepare', action='store_true', help='仅准备 QEMU，允许从 Ubuntu 源下载缺少的包，不安装')
+    args = parser.parse_args()
+    if os.geteuid() == 0 or os.uname().machine != 'x86_64':
+        sys.exit('请在 x86_64 上用普通用户运行')
+    VM.mkdir(parents=True, exist_ok=True)
+    cmd, env = emulator(args.prepare)
+    if args.prepare:
+        sp.run(cmd + ['--version'], env=env, check=True)
+        return
+    with tempfile.TemporaryDirectory(dir=VM) as temp:
+        work = Path(temp)
+        image = Path('/boot') / ('vmlinuz-' + RELEASE)
+        if not os.access(image, os.R_OK):
+            extract(['linux-image-' + RELEASE], work)
+            image = work / 'boot' / image.name
+        result = sp.run(cmd + [
+            # 用来宾指令计时，宿主忙时也能复验 180 毫秒以内的时序。
+            '-machine', 'pc', '-accel', 'tcg,thread=single', '-icount', 'shift=1,sleep=off',
+            '-cpu', 'max', '-smp', '2', '-m', '512M',
+            '-nodefaults', '-no-user-config', '-nic', 'none', '-display', 'none', '-monitor', 'none',
+            '-serial', 'stdio', '-no-reboot', '-kernel', image, '-initrd', initramfs(work),
+            '-append', 'console=ttyS0 panic=1 oops=panic rdinit=/init quiet'],
+            stdin=sp.DEVNULL, stdout=sp.PIPE, env=env, timeout=60, text=True, errors='replace')
+        print(result.stdout, end='')
+        if result.returncode or 'REGULUS_VM_OK' not in result.stdout.splitlines() or any(
+                s in result.stdout for s in ('REGULUS_VM_FAIL', 'Oops:', 'BUG:', 'WARNING: CPU:', 'Kernel panic')):
+            sys.exit('虚拟机验证失败')
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, KeyError, sp.SubprocessError) as e:
+        sys.exit(f'无法运行虚拟机验证 {e}')

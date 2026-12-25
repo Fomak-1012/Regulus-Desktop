@@ -1,0 +1,167 @@
+#!/usr/bin/python3
+"""生成候选窗主题。图形全部由下列几何绘制。文字由输入法按物理像素渲染，图形按逻辑像素绘制。
+
+Regulus-Light / Regulus-Dark 供合成器玻璃使用，底板透明。
+名称以 -Plain 结尾的两套自带底板，用于没有玻璃插件或降低透明度时。
+"""
+import math
+import os
+from pathlib import Path
+
+import cairo
+
+here = Path(__file__).resolve().parent
+K = 1
+# 与 compositor/glass.cpp 的 POPUP 一致：投影占用的四周留白、底板圆角
+PAD = dict(left=14, right=14, top=6, bottom=17)
+RADIUS, PILL = 12, 7.5
+INSET = 4.5
+TEXT = 20                                               # 候选文字行高。选中底图与成品同高，圆角不会被拉伸
+SIDE, RISE = 10, 4                                      # 选中底向文字外扩出的距离
+LOOK = {
+    'Light': dict(ink='#262628', dim='#7b7b80', pick='#ffffff', tone=(.945, .961, .984, .98), edge=(0, 0, 0, .17), shine=(1, 1, 1, .75),
+                  shadow=.20, top=(106, 146, 236), end=(70, 114, 218)),
+    'Dark': dict(ink='#ececee', dim='#9a9ba1', pick='#ffffff', tone=(.106, .145, .216, .98), edge=(0, 0, 0, .62), shine=(1, 1, 1, .17),
+                 shadow=.36, top=(90, 135, 234), end=(59, 100, 200))}
+
+
+def corner(g, x, y, w, h, r):
+    """与外壳一致的连续曲率圆角。"""
+    r = min(r, w / 2, h / 2)
+    room = min(1, max(0, (min(w, h) / 2 / r - 1) / .528))
+    R, n = min(r * (1.28 + .248 * room), w / 2, h / 2), 2 + 1.08 * room
+    for k, (cx, cy, sx, sy) in enumerate(((x, y, 1, 1), (x + w, y, -1, 1), (x + w, y + h, -1, -1), (x, y + h, 1, -1))):
+        for i in (range(24, -1, -1) if k % 2 == 0 else range(25)):
+            a = i / 24 * math.pi / 2
+            g.line_to(cx + sx * R * (1 - math.sin(a) ** (2 / n)), cy + sy * R * (1 - math.cos(a) ** (2 / n)))
+    g.close_path()
+
+
+def canvas(w, h):
+    s = cairo.ImageSurface(cairo.FORMAT_ARGB32, round(w * K), round(h * K))
+    g = cairo.Context(s)
+    g.scale(K, K)
+    return s, g
+
+
+def panel(path, look, plain):
+    w, h = 80, 74
+    s, g = canvas(w, h)
+    if plain:
+        x, y, W, H = PAD['left'], PAD['top'], w - PAD['left'] - PAD['right'], h - PAD['top'] - PAD['bottom']
+        for i in range(14, 0, -1):                       # 逐层叠加的柔和投影
+            g.new_path()
+            corner(g, x - i, y - i + 4.5, W + 2 * i, H + 2 * i, RADIUS + i)
+            g.set_source_rgba(0, 0, 0, look['shadow'] * (1 - i / 15) ** 2 / 4.2)
+            g.fill()
+        g.new_path()
+        corner(g, x, y, W, H, RADIUS)
+        g.set_source_rgba(*look['tone'])
+        g.set_operator(cairo.OPERATOR_SOURCE)
+        g.fill_preserve()
+        g.set_operator(cairo.OPERATOR_OVER)
+        g.clip_preserve()
+        g.set_line_width(2)
+        g.set_source_rgba(*look['shine'])
+        g.stroke()
+        g.reset_clip()
+        corner(g, x - .25, y - .25, W + .5, H + .5, RADIUS + .25)
+        g.set_line_width(.5)
+        g.set_source_rgba(*look['edge'])
+        g.stroke()
+    s.write_to_png(str(path / 'panel.png'))
+
+
+def pill(path, look):
+    w, h = 40, TEXT + 2 * RISE
+    s, g = canvas(w, h)
+    corner(g, 0, 0, w, h, PILL)
+    shade = cairo.LinearGradient(0, 0, 0, h)
+    shade.add_color_stop_rgb(0, *(v / 255 for v in look['top']))
+    shade.add_color_stop_rgb(1, *(v / 255 for v in look['end']))
+    g.set_source(shade)
+    g.fill()
+    s.write_to_png(str(path / 'pick.png'))
+
+
+def arrow(path, name, look, flip):
+    s, g = canvas(18, 28)
+    g.set_source_rgb(*(int(look['dim'][i:i + 2], 16) / 255 for i in (1, 3, 5)))
+    g.set_line_width(1.5)
+    g.set_line_cap(cairo.LINE_CAP_ROUND)
+    g.set_line_join(cairo.LINE_JOIN_ROUND)
+    x, d = (10.6, -3.6) if flip else (7.4, 3.6)
+    g.move_to(x, 14 - 4.2)
+    g.line_to(x + d, 14)
+    g.line_to(x, 14 + 4.2)
+    g.stroke()
+    s.write_to_png(str(path / name))
+
+
+def margin(section, left, right, top, bottom):
+    return f'[{section}]\nLeft={round(left * K)}\nRight={round(right * K)}\nTop={round(top * K)}\nBottom={round(bottom * K)}\n\n'
+
+
+def theme(name, look, plain):
+    path = here / f'Regulus-{name}{"-Plain" if plain else ""}'
+    path.mkdir(exist_ok=True)
+    panel(path, look, plain)
+    pill(path, look)
+    arrow(path, 'prev.png', look, True)
+    arrow(path, 'next.png', look, False)
+    text = f'''[Metadata]
+Name=Regulus {name}
+Version=1
+Author=Regulus
+Description=Regulus 会话候选窗
+ScaleWithDPI=False
+
+[InputPanel]
+NormalColor={look['ink']}
+HighlightColor={look['ink']}
+HighlightBackgroundColor=#00000000
+HighlightCandidateColor={look['pick']}
+CandidateLabelColor={look['dim']}
+HighlightCandidateLabelColor=#ffffffd8
+CandidateCommentColor={look['dim']}
+HighlightCandidateCommentColor=#ffffffd8
+LabelTextSizeFactor=80
+CommentTextSizeFactor=90
+PageButtonAlignment=Center
+FullWidthHighlight=True
+
+[InputPanel/Background]
+Image=panel.png
+
+'''
+    text += margin('InputPanel/Background/Margin', PAD['left'] + 22, PAD['right'] + 22, PAD['top'] + 22, PAD['bottom'] + 22)
+    text += margin('InputPanel/ContentMargin', PAD['left'] + INSET, PAD['right'] + INSET, PAD['top'] + INSET, PAD['bottom'] + INSET)
+    text += margin('InputPanel/ShadowMargin', PAD['left'], PAD['right'], PAD['top'], PAD['bottom'])
+    text += margin('InputPanel/TextMargin', SIDE, SIDE, RISE, RISE)
+    text += '[InputPanel/Highlight]\nImage=pick.png\n\n' + margin('InputPanel/Highlight/Margin', SIDE, SIDE, RISE, RISE)
+    text += '[InputPanel/PrevPage]\nImage=prev.png\n\n[InputPanel/NextPage]\nImage=next.png\n\n'
+    tone = '#%02x%02x%02x' % tuple(round(v * 255) for v in look['tone'][:3])
+    text += f'''[Menu]
+NormalColor={look['ink']}
+HighlightCandidateColor={look['pick']}
+
+[Menu/Background]
+Color={tone}
+BorderColor={'#c5cedb' if name == 'Light' else '#33415c'}
+BorderWidth=1
+
+[Menu/Highlight]
+Image=pick.png
+
+'''
+    text += margin('Menu/Highlight/Margin', SIDE, SIDE, RISE, RISE) + margin('Menu/ContentMargin', 5, 5, 5, 5) + margin('Menu/TextMargin', 10, 10, 4, 4)
+    text += f'[Menu/Separator]\nColor={look["dim"]}40\n'
+    (path / 'theme.conf').write_text(text)
+
+
+if __name__ == '__main__':
+    os.umask(0o022)
+    for name, look in LOOK.items():
+        for plain in (False, True):
+            theme(name, look, plain)
+    print('已生成四套候选窗主题')

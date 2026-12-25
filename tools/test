@@ -1,0 +1,90 @@
+#!/usr/bin/python3
+"""全部回归。每段使用独立的隔离会话，同时最多三个，性能对照最后单独运行。
+
+  tools/test                  全部
+  tools/test ime frame        指定测试
+  tools/test --list           列出名称与分段
+完整日志在 ~/.local/state/regulus/tests，不进入版本库。
+"""
+import os
+from pathlib import Path
+import re
+import subprocess as sp
+import sys
+import threading
+import time
+
+BASE = Path(__file__).resolve().parents[1]
+LOGS = Path(os.getenv('XDG_STATE_HOME', Path.home() / '.local/state')) / 'regulus/tests'
+# 与当前桌面共用核显，留出余量给应用初始化和输入事件。
+SLOTS = 3
+# 名称、命令、同时占用的隔离会话数。标有 SEGMENTS 的脚本逐段拆开
+TESTS = [
+    ('power', ['python3', '-m', 'unittest', 'system.test_backend', 'tests.test_uevent', 'tests.test_hints'], 0), ('keys', ['tests/keys'], 0),
+    ('stage', ['tests/stage'], 1), ('flow', ['tests/flow'], 1), ('files', ['tests/files'], 1), ('surface', ['tests/surface'], 1),
+    ('frame', ['tests/frame'], 1), ('bridge', ['tests/bridge'], 1), ('ime', ['tests/ime'], 1), ('lock', ['tests/lock', '.build/lock'], 2),
+    ('gestures', ['gestures/test'], 1), ('portal', ['tools/lab', 'tests/portal'], 1), ('office', ['workflow/test-office'], 1), ('deploy', ['tests/deploy'], 1),
+    ('flight-bench', ['tests/flight-bench'], SLOTS), ('bench', ['tests/bench'], SLOTS),
+]
+gate, free, results = threading.Condition(), SLOTS, {}
+
+
+def split():
+    for name, command, weight in TESTS:
+        script = BASE / command[-1]
+        found = re.search(r'^SEGMENTS = \((.+)\)$', script.read_text(), re.M) if weight == 1 and script.is_file() else None
+        parts = re.findall(r"'([^']+)'", found[1]) if found else [None]
+        for part in parts:
+            yield name, (f'{name} {part}' if part else name), command + ([part] if part else []), weight
+
+
+def run(label, command, weight):
+    global free
+    with gate:
+        gate.wait_for(lambda: free >= weight)
+        free -= weight
+    begun = time.monotonic()
+    try:
+        done = sp.run(command, cwd=BASE, stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.STDOUT, timeout=200,
+                      env={**os.environ, 'REGULUS_CONFIG': str(BASE / 'config/hyprland.conf')} if 'tools/lab' in command else None)
+        code, text = done.returncode, done.stdout.decode('utf-8', 'replace')
+    except sp.TimeoutExpired as error:
+        code, text = 1, (error.stdout or b'').decode('utf-8', 'replace') + '\n超时'
+    finally:
+        with gate:
+            free += weight
+            gate.notify_all()
+    log = LOGS / (label.replace(' ', '-') + '.log')
+    log.write_text(text)
+    note = next((re.sub(r'^\S*\s*通过[\s·。]*([\d.]+ 秒\s*)?', '', line) for line in reversed(text.splitlines()) if '通过' in line), '')
+    results[label] = code == 0
+    print(f"{'通过' if code == 0 else '失败'}  {label:16s}{time.monotonic() - begun:5.1f} 秒  {note if code == 0 else log}", flush=True)
+
+
+def main():
+    os.umask(0o077)
+    LOGS.mkdir(parents=True, exist_ok=True)
+    jobs, asked = list(split()), set(sys.argv[1:])
+    if asked == {'--list'}:
+        print('\n'.join(label for _, label, _, _ in jobs))
+        return 0
+    if asked - {name for name, *_ in jobs}:
+        sys.exit(__doc__.strip())
+    begun = time.monotonic()
+    threads = [threading.Thread(target=run, args=job[1:]) for job in jobs if (not asked or job[0] in asked) and job[3] < SLOTS]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    for job in jobs:
+        if (not asked or job[0] in asked) and job[3] >= SLOTS:
+            run(*job[1:])
+    # 子线程异常（例如日志目录不可写）也算失败，不能把缺少结果误报为全部通过。
+    expected = [label for name, label, *_ in jobs if not asked or name in asked]
+    bad = [label for label in expected if not results.get(label)]
+    print(f"共 {len(results)} 段，{'失败 ' + '、'.join(bad) if bad else '全部通过'}，用时 {time.monotonic() - begun:.0f} 秒")
+    return bool(bad)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -1,0 +1,123 @@
+#!/usr/bin/python3
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess as sp
+import sys
+import time
+
+src = Path(__file__).resolve().parent
+base = src.parent
+if len(sys.argv) == 1:
+    sp.run([base / "compositor/build", "gestures", "synthetic"], check=True)
+    os.environ["REGULUS_CONFIG"] = str(base / "config/hyprland.conf")
+    os.environ.pop("REGULUS_LAB", None)
+    os.execv(base / "tools/lab", ["lab", __file__, "--inside"])
+
+runtime = os.environ["XDG_RUNTIME_DIR"]
+if (sys.argv[1:] != ["--inside"] or os.environ.get("REGULUS_LAB") != "inside"
+        or os.environ.get("REGULUS_TEST") != "1" or not runtime.startswith("/tmp/rg.")):
+    sys.exit("需要独立实验会话")
+
+
+def hypr(*args):
+    return sp.check_output(["/usr/bin/hyprctl", *args], timeout=5, text=True).strip()
+
+
+def workspace():
+    return json.loads(hypr("-j", "activeworkspace"))["id"]
+
+
+def loaded():
+    return sum(1 for p in json.loads(hypr("-j", "plugin", "list")) if p["name"] == "regulus-gestures")
+
+
+out = base / ".build/compositor"
+plugin = out / "regulus-gestures.so"
+test = out / "regulus-synthetic.so"
+assert not hypr("configerrors")
+assert workspace() == 1
+for _ in range(2):
+    sp.run([src / "load", plugin], check=True)
+assert loaded() == 1
+assert hypr("reload") == "ok"
+time.sleep(0.25)
+assert loaded() == 1
+data = []
+with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+    sock.settimeout(0.3)
+    suffix = os.environ["HYPRLAND_INSTANCE_SIGNATURE"][-32:]
+    address = Path(runtime) / f"rg-{suffix}.sock"
+    sock.bind(str(address))
+    assert hypr("plugin", "load", test) == "ok"
+    assert hypr("dispatch", "regulus-test-swipe", "suite") == "ok"
+    while True:
+        try:
+            panel, value, phase = sock.recv(64).decode("ascii").split()
+            data.append((panel, float(value), phase))
+        except TimeoutError:
+            break
+expected = []
+for panel, values, phase in [
+        ("dock", [0.5, 0.5, 0.1], "end"), ("top", [1], "cancel"),
+        ("overview", [0.5, 1], "end"), ("overview", [-0.75], "end"),
+        ("workspace", [0.5, 0], "end"), ("workspace", [0.25, 0.5, 0.75, 1], "end")]:
+    expected.append((panel, 0, "begin"))
+    expected.extend((panel, value, "move") for value in values)
+    expected.append((panel, values[-1], phase))
+assert data == expected, data
+assert workspace() == 2, workspace()
+print(f"隔离通过。收到 {len(data)} 个预期事件，双指、四指横滑无副作用，四指反向及取消、三指概览及原生横滑 1 → 2 正常。")
+
+# 模拟界面重启后重新绑定相同路径，确认跨工作区切换没有改变研究窗口。
+address.unlink()
+PAIR = ("org.regulus.Left", "org.regulus.Right")
+
+
+def layout():
+    pair = {c["class"]: (c["pid"], c["at"], c["size"]) for c in json.loads(hypr("-j", "clients"))
+            if c["class"] in PAIR}
+    assert len(pair) == 2
+    return pair, json.loads(hypr("-j", "activewindow"))["class"]
+
+
+for name in PAIR:
+    sp.Popen(["ghostty", "--gtk-single-instance=false", f"--class={name}", "--linux-cgroup=never", "--confirm-close-surface=false", "-e", "sleep", "60"],
+             stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+    for _ in range(100):
+        if window := next((c for c in json.loads(hypr("-j", "clients")) if c["class"] == name), None):
+            break
+        time.sleep(0.05)
+    assert window, "测试终端没有打开"
+    hypr("dispatch", "settiled", "address:" + window["address"])
+time.sleep(0.5)
+assert hypr("dispatch", "splitratio", "0.14") == "ok"
+time.sleep(0.35)
+before = layout()
+assert before[1] in before[0]
+assert len({v[2][0] for v in before[0].values()}) == 2
+with sp.Popen([base / "bridge.py"], stdin=sp.PIPE, stdout=sp.PIPE, text=True) as bridge:
+    for _ in range(100):
+        if address.exists():
+            break
+        time.sleep(0.025)
+    assert address.exists()
+    for direction, target in [("right", 1), ("left", 2)]:
+        assert hypr("dispatch", "regulus-test-swipe", direction) == "ok"
+        time.sleep(0.45)
+        assert workspace() == target
+    packets, _ = bridge.communicate(timeout=5)
+    events = [e["gesture"] for e in map(json.loads, packets.splitlines()) if "gesture" in e]
+    assert [e for e in events if e[2] == "end"] == [["workspace", -1, "end"], ["workspace", 1, "end"]]
+    assert any(e[2] == "move" for e in events)
+assert layout() == before
+print("双窗往返 2 → 1 → 2，终端进程、不对称分屏和焦点保持，桥接进度与松手方向正确。")
+for c in json.loads(hypr("-j", "clients")):
+    if c["class"] in before[0]:
+        hypr("dispatch", "closewindow", "address:" + c["address"])
+time.sleep(0.2)
+for path in [test, plugin]:
+    assert hypr("plugin", "unload", path) == "ok"
+assert not loaded() and not hypr("configerrors")
+print("重复加载、重载、卸载通过。")

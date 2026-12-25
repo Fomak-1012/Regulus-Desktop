@@ -1,0 +1,151 @@
+#!/usr/bin/python3
+"""仅管理本次 Hyprland 实例中由 Regulus 创建的 Ghostty 窗口。"""
+import fcntl
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess as sp
+import sys
+import time
+
+BASE = Path(__file__).resolve().parent
+HOME = Path.home()
+TEST = os.getenv("REGULUS_TEST") == "1"
+PREFIX = "org.regulus."
+SPECIAL = "special:regulus"
+
+
+def hypr(*args):
+    result = sp.run(["hyprctl",*args], capture_output=True, text=True, timeout=4, check=True)
+    return result.stdout.strip()
+
+
+def query(kind):
+    return json.loads(hypr("-j",kind))
+
+
+def dispatch(*args):
+    result = hypr("dispatch",*args)
+    if result != "ok":
+        raise RuntimeError("窗口操作未完成，请检查 Hyprland 的工作区与窗口规则")
+
+
+def monitor():
+    return next(m for m in query("monitors") if m["focused"])
+
+
+def client(role):
+    return next((c for c in query("clients") if c.get("mapped")
+                 and c["class"] == PREFIX+role),None)
+
+
+def focus(c):
+    if query("activewindow").get("address") != c["address"]:
+        dispatch("focuswindow","address:"+c["address"])
+
+
+def theme():
+    state = Path(os.getenv("XDG_STATE_HOME",HOME/".local/state"))/"regulus/settings.json"
+    try:
+        settings=json.loads(state.read_text())
+        if not isinstance(settings,dict):
+            settings={}
+    except (OSError,ValueError):
+        settings={}
+    if settings.get("terminal","match" if TEST else "original") != "match":
+        return []
+    # 配色文件随发行版本放在一起，不写入用户的 Ghostty 配置。已打开的窗口随桌面深浅切换，不再弹出重新载入的提示。
+    look = BASE.parent/"look/ghostty"
+    return [f"--theme=light:{look/'regulus-light'},dark:{look/'regulus-dark'}","--app-notifications=no-config-reload"]
+
+
+def launch(role):
+    args = ["ghostty","--gtk-single-instance=false","--class="+PREFIX+role,*theme()]
+    if role != "Terminal":
+        args += ["--gtk-titlebar=false","--window-padding-x=16","--window-padding-y=12"]
+    if TEST:
+        # 只在替身 HOME 中创建新的合成终端，不向运行中的终端写入内容。
+        if HOME.resolve() == Path(__import__('pwd').getpwuid(os.getuid()).pw_dir).resolve():
+            raise RuntimeError("隔离测试必须指定临时 HOME")
+        args = [*args[:3],"--window-padding-x=10","--window-padding-y=8",*args[3:],
+                 "--font-family=JetBrainsMono Nerd Font","--font-family=Noto Sans CJK SC",
+                 "--font-size=12","--confirm-close-surface=false","--linux-cgroup=never",
+                 "--resize-overlay=never"]
+    # Ghostty 只在自己收到按键时上报光标位置。玻璃插件会在拼音起始时促使它重新上报，候选窗由合成器显示。
+    # 没有插件时改用 Fcitx 模块，由它在窗口内定位。仅给新进程传入。
+    env = os.environ.copy()
+    if TEST:
+        env["SHELL"] = "/usr/bin/zsh"
+    if env.get('HYPRLAND_INSTANCE_SIGNATURE') and shutil.which('fcitx5'):
+        if env.get('GTK_IM_MODULE') in (None,'','fcitx'):
+            env['GTK_IM_MODULE'] = '' if 'regulus-glass' in hypr('plugin','list') else 'fcitx'
+    proc = sp.Popen(args,env=env,stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=sp.DEVNULL,start_new_session=True)
+    if role == "Terminal":
+        return
+    for _ in range(100):
+        c = client(role)
+        if c:
+            return c
+        if proc.poll() is not None:
+            break
+        time.sleep(.05)
+    raise RuntimeError("Ghostty 未在 5 秒内映射，请核对工作区规则或检查 Ghostty 配置")
+
+
+def quick(folder):
+    state = folder/"return"
+    current = monitor()["specialWorkspace"]["name"]
+    if current==SPECIAL:
+        dispatch("togglespecialworkspace","regulus")
+        if state.is_file():
+            # 仅原工作区仍存在相同进程时显式归还焦点。
+            prev = json.loads(state.read_text())
+            state.unlink()
+            for c in query("clients"):
+                if (c["address"]==prev["address"] and c["pid"]==prev["pid"]
+                    and c["workspace"]["id"]==monitor()["activeWorkspace"]["id"]):
+                    focus(c)
+                    break
+        return
+    old = query("activewindow")
+    state.unlink(missing_ok=True)
+    if old and not current:
+        state.write_text(json.dumps({"address":old["address"],"pid":old["pid"]}))
+    c = client("Quick") or launch("Quick")
+    if c["workspace"]["name"] != SPECIAL:
+        dispatch("movetoworkspacesilent",SPECIAL+",address:"+c["address"])
+    if monitor()["specialWorkspace"]["name"] != SPECIAL:
+        dispatch("togglespecialworkspace","regulus")
+    focus(c)
+
+
+def main(args):
+    cmd = args[0] if args else "terminal"
+    if cmd in ("document","writer","slides","sheet","draw"):
+        from office import open_document
+        return open_document(cmd,args[1] if len(args)>1 else None)
+    if cmd=="terminal":
+        launch("Terminal")
+        return
+    if not os.getenv("HYPRLAND_INSTANCE_SIGNATURE"):
+        raise RuntimeError("请在 Regulus Hyprland 会话中使用此操作")
+    folder = Path(os.environ["XDG_RUNTIME_DIR"])/"hypr"/os.environ["HYPRLAND_INSTANCE_SIGNATURE"]/"regulus-windows"
+    folder.mkdir(mode=0o700,exist_ok=True)
+    with (folder/"lock").open("a") as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        if cmd=="quick":
+            quick(folder)
+        else:
+            raise ValueError("可用入口为 terminal quick document writer sheet slides draw")
+
+
+if __name__=="__main__":
+    try:
+        main(sys.argv[1:])
+    except (OSError,ValueError,RuntimeError,sp.SubprocessError,KeyError,StopIteration) as error:
+        message = str(error) if isinstance(error,(RuntimeError,ValueError)) else "启动失败，请检查依赖、会话或项目路径"
+        print(message,file=sys.stderr)
+        if not TEST and shutil.which("notify-send"):
+            sp.run(["notify-send","Regulus",message],check=False)
+        sys.exit(1)

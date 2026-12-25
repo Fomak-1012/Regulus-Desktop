@@ -1,0 +1,472 @@
+#!/usr/bin/python3
+"""窗口框架插件回归。各段在独立会话中并行，使用真实指针事件与真实应用窗口。
+
+  tests/frame                  全部分段
+  tests/frame lights drag      指定分段
+"""
+import json
+import os
+from pathlib import Path
+import subprocess as sp
+import sys
+import tempfile
+import threading
+import time
+
+sys.dont_write_bytecode = True
+base = Path(__file__).resolve().parents[1]
+SEGMENTS = ('lights', 'stash', 'cycle', 'drag', 'flight', 'berth', 'unplug')
+PLUGIN = base / '.build/compositor/regulus-frame.so'
+
+
+def outside(names):
+    results = {}
+
+    def one(name):
+        begun = time.monotonic()
+        try:
+            done = sp.run([base / 'tools/lab', base / 'tests/frame', '--inside', name], capture_output=True, text=True, errors='replace', timeout=70,
+                          env={**os.environ, 'REGULUS_CONFIG': str(base / 'config/hyprland.conf')})
+            results[name] = done.returncode, done.stdout + done.stderr, time.monotonic() - begun
+        except sp.TimeoutExpired as error:
+            results[name] = 1, (error.stdout or b'').decode('utf-8', 'replace') + '\n超时', time.monotonic() - begun
+
+    threads = [threading.Thread(target=one, args=(n,)) for n in names]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    failed = 0
+    for name in names:
+        code, text, spent = results[name]
+        note = next((line for line in text.splitlines() if line.startswith('通过 ')), '')
+        failed += bool(code or not note)
+        print(f"{name:7s} {'通过' if note and not code else '失败'}  {spent:4.1f} 秒  {note[3:]}")
+        if code or not note:
+            print('\n'.join(line for line in text.splitlines() if 'ld.so' not in line)[-3500:])
+    return bool(failed)
+
+
+def hypr(*args):
+    return sp.run(['hyprctl', *args], capture_output=True, text=True, timeout=5).stdout.strip()
+
+
+def clients():
+    return json.loads(hypr('-j', 'clients'))
+
+
+def find(name):
+    return next((c for c in clients() if c['class'] == name), None)
+
+
+def until(check, note, limit=5):
+    end = time.monotonic() + limit
+    while time.monotonic() < end:
+        value = check()
+        if value:
+            return value
+        time.sleep(.04)
+    raise AssertionError(note)
+
+
+def act(*steps):
+    sp.run([os.environ['REGULUS_INPUT'], *steps], check=True, timeout=15)
+
+
+def load():
+    assert hypr('plugin', 'load', str(PLUGIN)) == 'ok', '插件未能加载'
+
+
+def unload():
+    assert hypr('plugin', 'unload', str(PLUGIN)) == 'ok', '插件未能卸载'
+
+
+def terminal(name='org.regulus.Frame', at=(400, 260), size=(640, 400)):
+    """要求合成器绘制边框的真实窗口。"""
+    sp.Popen(['ghostty', '--config-default-files=false', f'--class={name}', '--gtk-single-instance=false', '--confirm-close-surface=false', '--cursor-style-blink=false', '-e', 'sleep', '90'],
+             stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+    c = until(lambda: find(name), '终端未打开', 8)
+    a = 'address:' + c['address']
+    if not c['floating']:
+        hypr('dispatch', 'setfloating', a)
+    hypr('--batch', f'dispatch resizewindowpixel exact {size[0]} {size[1]},{a}; dispatch movewindowpixel exact {at[0]} {at[1]},{a}')
+    until(lambda: find(name)['size'] == list(size) and find(name)['at'] == list(at), f'窗口尺寸不符 {find(name)["at"]} {find(name)["size"]}')
+    time.sleep(.5)
+    return a
+
+
+def files():
+    folder = Path.home() / '科研'
+    folder.mkdir(exist_ok=True)
+    sp.Popen(['nautilus', folder], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+    c = until(lambda: find('org.gnome.Nautilus'), '文件管理器未打开', 8)
+    return 'address:' + c['address']
+
+
+def shot():
+    from PIL import Image
+    with tempfile.NamedTemporaryFile(suffix='.png') as f:
+        sp.run(['grim', '-o', 'RG', f.name], check=True, timeout=6)
+        return Image.open(f.name).convert('RGB').copy()
+
+
+def near(a, b, limit=12):
+    return max(abs(x - y) for x, y in zip(a, b)) <= limit
+
+
+def bar(name='org.regulus.Frame'):
+    """标题栏左上角与三个按钮的圆心，逻辑坐标。"""
+    c = find(name)
+    x, y = c['at'][0], c['at'][1] - 32
+    return x, y, [(x + c['size'][0] - 16 - 23 * i, y + 16) for i in (0, 2, 1)]    # 关闭、最小化、缩放
+
+
+# ───────────────────────── 分段
+
+def lights():
+    """按钮颜色与外形、点击、双击、拖动、边缘缩放"""
+    load()
+    a = terminal()
+    x, y, dots = bar()
+    s = 1.5
+    # 窗口到位后，Ghostty 才可能提交最终底色。插件二次取样后还会渐变 160 ms。
+    # 等待两张相隔至少一个渐变时长的画面稳定，再在同一帧检查接缝、圆角和按钮。
+    end, previous = time.monotonic() + 3, None
+    while True:
+        im = shot()
+        seam = [im.getpixel((round((x + 320) * s), round((y + 32) * s) + d)) for d in (-4, 6)]
+        if seam == previous and near(*seam, 3):
+            break
+        assert time.monotonic() < end, f'标题栏与内容颜色未稳定或不连续 {previous} → {seam}'
+        previous = seam
+        time.sleep(.18)
+    tones = [im.getpixel((round(px * s), round(py * s))) for px, py in dots]
+    expected = [(63, 102, 207), (169, 200, 255), (111, 156, 242)]
+    assert all(near(a, b, 2) for a, b in zip(tones, expected)), tones
+    inside, corner = im.getpixel((round((x + 200) * s), round((y + 4) * s))), im.getpixel((round(x * s) + 1, round(y * s) + 1))
+    assert not near(inside, corner, 20), f'外角没有倒圆 {inside} {corner}'
+    # 按下后移开再松手不生效
+    act(f'm {dots[0][0]} {dots[0][1]}', 'd', 'g 700 200 60', 'u', 'w 150')
+    assert find('org.regulus.Frame'), '移开后仍被关闭'
+    # 双击缩放，再次双击还原
+    before = find('org.regulus.Frame')['size']
+    act(f'm {x + 330} {y + 14}', 'c', 'w 60', 'c', 'w 500')
+    big = until(lambda: (c := find('org.regulus.Frame'))['fullscreen'] == 1 and c, '双击未放大')
+    assert big['size'][0] > 1200, big['size']
+    act('w 450', f'm {big["at"][0] + 330} {big["at"][1] - 16}', 'c', 'w 60', 'c', 'w 500')
+    until(lambda: find('org.regulus.Frame')['fullscreen'] == 0 and find('org.regulus.Frame')['size'] == before, '再次双击未还原')
+    # 拖动标题栏，窗口跟随指针
+    x, y, dots = bar()
+    act('w 450', f'm {x + 330} {y + 14}', 'd', f'g {x + 450} {y + 94} 160', 'w 40')
+    moving = find('org.regulus.Frame')['at']
+    assert abs(moving[0] - x - 120) <= 6 and abs(moving[1] - 32 - y - 80) <= 6, (moving, x, y)
+    act('u', 'w 250')
+    # 缩放按钮
+    x, y, dots = bar()
+    act(f'm {dots[2][0]} {dots[2][1]}', 'w 80', 'c', 'w 400')
+    until(lambda: find('org.regulus.Frame')['fullscreen'] == 1, '缩放按钮未放大')
+    x, y, dots = bar()
+    act(f'm {dots[2][0]} {dots[2][1]}', 'w 80', 'c', 'w 400')
+    until(lambda: find('org.regulus.Frame')['fullscreen'] == 0, '缩放按钮未还原')
+    # 黄色与红色
+    x, y, dots = bar()
+    act(f'm {dots[1][0]} {dots[1][1]}', 'w 80', 'c', 'w 200')
+    until(lambda: find('org.regulus.Frame')['workspace']['name'] == 'special:minimized', '黄色按钮未最小化')
+    assert 'error' not in hypr('dispatch', 'regulus:restore', a)
+    until(lambda: find('org.regulus.Frame')['workspace']['name'] == '1', '未还原到原工作区')
+    x, y, dots = bar()
+    act('w 400', f'm {dots[0][0]} {dots[0][1]}', 'w 80', 'c', 'w 200')
+    until(lambda: not find('org.regulus.Frame'), '红色按钮未关闭')
+    return '颜色与圆角、按下取消、双击、拖动、放大、最小化、关闭均由真实指针触发'
+
+
+def stash():
+    """最小化后几何与焦点、自绘标题栏的应用、无名还原"""
+    load()
+    f = files()
+    size = find('org.gnome.Nautilus')
+    c = size
+    assert c, '文件管理器丢失'
+    a = terminal(at=(500, 300))
+    before = find('org.regulus.Frame')
+    hypr('dispatch', 'regulus:minimize', a)
+    until(lambda: find('org.regulus.Frame')['workspace']['name'] == 'special:minimized', '未最小化')
+    assert json.loads(hypr('-j', 'activewindow')).get('class') == 'org.gnome.Nautilus', '焦点未交给前一窗口'
+    hypr('dispatch', 'workspace', '2')
+    hypr('dispatch', 'regulus:restore')                    # 不带参数时还原最近一个
+    until(lambda: json.loads(hypr('-j', 'activeworkspace'))['id'] == 1, '还原后未切回原工作区')
+    after = find('org.regulus.Frame')
+    assert after['at'] == before['at'] and after['size'] == before['size'], (before['at'], after['at'], before['size'], after['size'])
+    assert json.loads(hypr('-j', 'activewindow'))['class'] == 'org.regulus.Frame', '还原后没有获得焦点'
+    # 自绘标题栏的应用不再加一条，插件也不改变它的位置
+    im, n = shot(), find('org.gnome.Nautilus')
+    unload()
+    time.sleep(.4)
+    assert find('org.gnome.Nautilus')['at'] == n['at'] and find('org.gnome.Nautilus')['size'] == n['size'], '自绘窗口被改动'
+    load()
+    # 最小化期间直接关闭
+    hypr('dispatch', 'regulus:minimize', f)
+    until(lambda: find('org.gnome.Nautilus')['workspace']['name'] == 'special:minimized', '文件管理器未最小化')
+    hypr('dispatch', 'closewindow', f)
+    until(lambda: not find('org.gnome.Nautilus'), '最小化窗口未能关闭')
+    assert 'ok' != hypr('dispatch', 'regulus:restore'), '记录未清理'
+    return '焦点交接、跨工作区还原、几何保持、自绘应用不受影响、最小化期间关闭'
+
+
+def drag():
+    """自绘标题栏的拖动请求：跟随、贴顶、放大后拖下、拖动中途应用消失、卸载后不残留"""
+    load()
+    a, name = files(), 'org.gnome.Nautilus'
+    get = lambda: find(name)
+    hypr('--batch', f'dispatch setfloating {a}; dispatch resizewindowpixel exact 880 540,{a}; dispatch movewindowpixel exact 280 200,{a}')
+    until(lambda: get()['at'] == [280, 200] and get()['size'] == [880, 540], '窗口尺寸不符')
+    time.sleep(.6)
+    act('m 800 224', 'w 80', 'd', 'w 40', 'g 900 300 260', 'w 60')
+    held = get()['at']
+    act('u', 'w 200')
+    assert 70 <= held[0] - 280 <= 100 and 50 <= held[1] - 200 <= 76, f'没有跟随指针 {held}'
+    assert get()['at'] == held and get()['size'] == [880, 540], (get()['at'], held)
+    # 松手后指针回到应用，双击标题栏仍由应用处理
+    act('w 450', f'm {held[0] + 120} {held[1] + 24}', 'w 80', 'c', 'w 60', 'c', 'w 600')
+    big = until(lambda: get()['fullscreen'] == 1 and get(), '拖动后双击标题栏没有反应')
+    act('w 450', f'm 700 {big["at"][1] + 24}', 'w 60', 'd', 'w 40', f'g 720 {big["at"][1] + 180} 260', 'w 60', 'u', 'w 300')
+    c = get()
+    assert c['fullscreen'] == 0 and c['size'] == [880, 540], f'拖下后没有还原 {c["fullscreen"]} {c["size"]}'
+    assert c['at'][0] < 720 < c['at'][0] + 880 and c['at'][1] <= big['at'][1] + 180 <= c['at'][1] + 60, f'指针脱离标题栏 {c["at"]}'
+    # 向上拖出屏幕后标题栏仍可触及
+    act('w 450', f'm {c["at"][0] + 520} {c["at"][1] + 24}', 'w 60', 'd', 'w 40', f'g {c["at"][0] + 520} 0 240', 'w 60', 'u', 'w 400')
+    assert get()['at'][1] >= 0, f'标题栏被拖出屏幕 {get()["at"]}'
+    # 拖动中途应用退出，之后的拖动不受影响
+    sp.Popen(['gnome-text-editor', '--standalone', '--new-window'], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+    e = until(lambda: find('org.gnome.TextEditor'), '文本编辑未打开', 8)
+    time.sleep(.6)
+    e = find('org.gnome.TextEditor')
+    x, y = e['at'][0] + e['size'][0] // 2, e['at'][1] + 22
+    act(f'm {x} {y}', 'w 60', 'd', 'w 40', f'g {x + 60} {y + 60} 160')
+    os.kill(e['pid'], 9)
+    until(lambda: not find('org.gnome.TextEditor'), '文本编辑未退出')
+    act('g 700 600 60', 'u', 'w 200')
+    hypr('dispatch', f'movewindowpixel exact 200 160,{a}')
+    until(lambda: get()['at'] == [200, 160], '窗口没有就位')
+    act('w 400', 'm 720 184', 'w 60', 'd', 'w 40', 'g 780 260 200', 'w 60', 'u', 'w 200')
+    assert get()['at'][1] > 200, f'之后的拖动失效 {get()["at"]}'
+    # 卸载后请求不再触达已卸载的代码
+    at = get()['at']
+    unload()
+    act('w 400', f'm {at[0] + 520} {at[1] + 24}', 'w 60', 'd', 'w 40', f'g {at[0] + 600} {at[1] + 90} 160', 'u', 'w 200')
+    assert get()['at'] == at and hypr('version'), '卸载后仍有残留处理'
+    return '跟随指针、松手后应用继续接收点击、放大后拖下还原、不会拖出屏幕、应用中途退出与卸载后均正常'
+
+
+def cycle():
+    """带窗口反复装卸、重读配置、卸载时不遗留看不见的窗口"""
+    load()
+    a = terminal()
+    terminal('org.regulus.Second', at=(700, 420), size=(520, 320))
+    for turn in range(6):
+        hypr('dispatch', 'regulus:minimize', a)
+        time.sleep(.12)
+        unload()
+        time.sleep(.12)
+        assert find('org.regulus.Frame')['workspace']['name'] == '1', '卸载后窗口仍不可见'
+        load()
+        time.sleep(.12)
+        if turn % 2:
+            assert hypr('reload') == 'ok'
+            time.sleep(.2)
+    assert not hypr('configerrors'), hypr('configerrors')
+    # 装卸后按钮仍可用
+    hypr('dispatch', 'focuswindow', a)
+    time.sleep(.4)
+    x, y, dots = bar()
+    act(f'm {dots[1][0]} {dots[1][1]}', 'w 80', 'c', 'w 200')
+    until(lambda: find('org.regulus.Frame')['workspace']['name'] == 'special:minimized', '装卸后按钮失效')
+    # 快速切换焦点与标题时持续绘制
+    second = 'address:' + find('org.regulus.Second')['address']
+    hypr('dispatch', 'regulus:restore', a)
+    for i in range(30):
+        hypr('dispatch', 'focuswindow', a if i % 2 else second)
+    time.sleep(.2)
+    assert len(clients()) == 2
+    unload()
+    return '六次装卸与重读配置后窗口全部可见，按钮继续可用，合成器保持运行'
+
+
+def spread(empty, image, y):
+    """这一行中与空桌面不同的范围，逻辑坐标"""
+    from PIL import ImageChops
+    row = (0, round(y * 1.5), image.width, round(y * 1.5) + 1)
+    box = ImageChops.difference(empty.crop(row).convert('L'), image.crop(row).convert('L')).point(lambda v: 255 * (v > 60)).getbbox()
+    return (box[0] / 1.5, box[2] / 1.5) if box else None
+
+
+def same(a, b):
+    from PIL import ImageChops
+    return max(high for _, high in ImageChops.difference(a.convert('RGB'), b.convert('RGB')).getextrema()) <= 6
+
+
+def flight():
+    """最小化形变的中间帧、终点、折返、途中关闭与关闭动画"""
+    load()
+    time.sleep(.3)                                          # 装载插件会重读配置，之后再设置
+    hypr('keyword', 'animations:enabled', '0')
+    hypr('keyword', 'misc:background_color', 'rgb(b0d0f0)')
+    a = terminal(at=(200, 120), size=(700, 420))
+    act('m 1400 40')
+    hypr('dismissnotify')
+    hypr('dispatch', 'workspace', '2')
+    time.sleep(.5)
+    empty = shot()
+    hypr('dispatch', 'workspace', '1')
+    time.sleep(.5)
+    whole = shot()
+    assert spread(empty, whole, 300) and not same(empty, whole)
+    state = lambda: find('org.regulus.Frame')['workspace']['name']
+    hypr('keyword', 'animations:enabled', '1')
+    hypr('dispatch', 'regulus:dock', 'RG', f"{a.split(':')[1]}=1000,850")
+    hypr('keyword', 'plugin:regulus-frame:pace', '10')     # 全程 5.2 秒
+    hypr('dispatch', 'regulus:minimize', a)
+    begun = time.monotonic()
+    assert state() == 'special:minimized', '窗口应立即归位，动画只负责画面'
+    # 中途：上缘仍宽，下缘已收窄并移向落点
+    time.sleep(max(0, 1.7 - time.monotonic() + begun))
+    middle = shot()
+    rows = [spread(empty, middle, y) for y in (150, 380, 560, 680)]
+    widths = [r[1] - r[0] if r else 0 for r in rows]
+    assert widths[0] > 560 and widths[0] > widths[1] > widths[2] > widths[3] > 30, rows
+    centers = [sum(r) / 2 for r in rows]
+    assert centers == sorted(centers) and 800 < centers[3] < 1010, rows
+    time.sleep(max(0, 5.9 - time.monotonic() + begun))
+    assert same(empty, shot()), '动画结束后留有残影'
+    # 还原到一半再收回，随后再次还原，最终画面与原先一致
+    hypr('keyword', 'plugin:regulus-frame:pace', '40')
+    hypr('dispatch', 'regulus:restore', a)
+    time.sleep(.5)
+    assert state() == '1' and not same(empty, shot())
+    hypr('dispatch', 'regulus:minimize', a)
+    time.sleep(.2)
+    hypr('dispatch', 'regulus:restore', a)
+    time.sleep(1.8)
+    act('m 1400 40')
+    time.sleep(.4)
+    assert state() == '1' and same(whole, shot()), '折返后窗口没有完整恢复'
+    # 途中关闭应用
+    hypr('dispatch', 'regulus:minimize', a)
+    time.sleep(.2)
+    hypr('dispatch', 'closewindow', a)
+    until(lambda: not find('org.regulus.Frame'), '途中未能关闭')
+    time.sleep(.5)
+    assert same(empty, shot()), '途中关闭后留有残影'
+    # 途中卸载，窗口立即可见
+    a = terminal(at=(200, 120), size=(700, 420))
+    time.sleep(.6)
+    hypr('dispatch', 'regulus:minimize', a)
+    time.sleep(.2)
+    hypr('dispatch', 'regulus:restore', a)
+    unload()
+    time.sleep(.3)
+    assert spread(empty, shot(), 300), '途中卸载后窗口不可见'
+    # 减少动态效果时直接完成
+    load()
+    time.sleep(.4)
+    hypr('keyword', 'misc:background_color', 'rgb(b0d0f0)')
+    hypr('keyword', 'plugin:regulus-frame:pace', '5')
+    hypr('keyword', 'animations:enabled', '0')
+    time.sleep(.3)
+    hypr('dispatch', 'regulus:minimize', a)
+    time.sleep(.25)
+    assert same(empty, shot()), '关闭动画后仍有形变'
+    # 外观渐变：旧画面淡出，结束后不留痕迹
+    hypr('keyword', 'animations:enabled', '1')
+    hypr('dispatch', 'regulus:veil', '0')
+    hypr('keyword', 'misc:background_color', 'rgb(000000)')
+    time.sleep(1.5)
+    blue = shot().getpixel((300, 900))[2]
+    assert 30 < blue < 225, blue
+    time.sleep(6)   # 二十分之一速度下全程 8.4 秒
+    until(lambda: shot().getpixel((300, 900))[:3] == (0, 0, 0), '渐变没有结束', 4)
+    return '下缘先收拢并对准落点，结束无残影，中途折返、关闭与卸载均恢复正常，减少动态效果时直接完成，外观整屏渐变'
+
+
+def unplug():
+    """还原途中移除虚拟外屏，检查迁回后的窗口像素。"""
+    load()
+    time.sleep(.4)
+    monitors = lambda: {m['name']: m for m in json.loads(hypr('-j', 'monitors'))}
+    for name in set(monitors()) - {'RG'}:
+        hypr('output', 'remove', name)
+    hypr('output', 'create', 'headless', 'EXT')
+    until(lambda: 'EXT' in monitors(), '虚拟外屏没有出现')
+    hypr('keyword', 'monitor', 'EXT,2160x1350@60,1440x0,1.5')
+    hypr('keyword', 'animations:enabled', '0')
+    hypr('keyword', 'misc:background_color', 'rgb(b0d0f0)')
+    hypr('dismissnotify')
+    until(lambda: monitors()['EXT']['x'] == 1440, '虚拟外屏未就位')
+    a = terminal(at=(300, 200))
+    c = lambda: find('org.regulus.Frame')
+
+    def center():
+        w = c()
+        return shot().getpixel(tuple(round(1.5 * (x + n / 2)) for x, n in zip(w['at'], w['size'])))
+
+    # 先等 Ghostty 画出终端背景，避开 GTK 初始化时的浅色占位。
+    before = until(lambda: (color := center()) and max(color) < 100 and color, '终端尚未完成首次绘制')
+    hypr('dispatch', 'movetoworkspace', '6,' + a)
+    hypr('dispatch', 'moveworkspacetomonitor', '6 EXT')
+    until(lambda: c()['monitor'] == monitors()['EXT']['id'], '窗口没有移到外屏')
+    hypr('dispatch', 'focuswindow', a)
+    time.sleep(.3)
+    assert hypr('dispatch', 'regulus:minimize', a) == 'ok'
+    time.sleep(.3)
+    hypr('keyword', 'animations:enabled', '1')
+    hypr('keyword', 'plugin:regulus-frame:pace', '10')
+    assert hypr('dispatch', 'regulus:restore', a) == 'ok'
+    time.sleep(.5)
+    assert c()['monitor'] == monitors()['EXT']['id'], '没有在外屏还原'
+    hypr('output', 'remove', 'EXT')
+    until(lambda: 'EXT' not in monitors() and c()['monitor'] == monitors()['RG']['id'], '窗口未迁回主屏')
+    hypr('dispatch', 'focuswindow', a)
+    time.sleep(.6)
+    until(lambda: near(center(), before), lambda: f'窗口迁回后仍未显示，原色 {before}，现在 {center()}', 2)
+    return '还原期间移除虚拟外屏，主屏上的终端重新可见'
+
+
+def berth():
+    """拖到屏幕边缘贴靠，拖开后恢复原来的大小"""
+    load()
+    a = terminal(at=(300, 200), size=(640, 400))
+    outer = lambda: (lambda c: (c['at'][0], c['at'][1] - 32, c['size'][0], c['size'][1] + 32))(find('org.regulus.Frame'))
+    area = json.loads(hypr('-j', 'monitors'))[0]['reserved']
+    left, top, width, height = 8, area[1] + 4, 1440 - 16, 900 - area[1] - area[3] - 10
+    half, quarter = (width - 8) // 2, (height - 8) // 2
+
+    def pull(x, y, release=True):
+        c = outer()
+        act(f'm {c[0] + c[2] // 2 + 90} {c[1] + 14}', 'w 60', 'd', f'g 700 420 120', f'g {x} {y} 160', 'w 60', *(['u', 'w 200'] if release else []))
+
+    for spot, box in (((0, 450), (left, top, half, height)), ((1439, 450), (left + width - half, top, half, height)), ((700, 1), (left, top, width, height)),
+                      ((1, 40), (left, top, half, quarter)), ((1438, 880), (left + width - half, top + height - quarter, half, quarter))):
+        pull(*spot)
+        until(lambda: all(abs(p - q) <= 1 for p, q in zip(outer(), box)), f'{spot} 贴靠为 {outer()}，应为 {box}')
+        pull(700, 420)
+        assert outer()[2:] == (640, 432), ('拖开后大小没有恢复', outer())
+    # 经过边缘又离开，不贴靠
+    pull(0, 450, release=False)
+    act('g 600 400 120', 'w 60', 'u', 'w 200')
+    assert outer()[2:] == (640, 432), outer()
+    # 命令与菜单共用同一套尺寸
+    assert hypr('dispatch', 'regulus:tile', 'left', a) == 'ok'
+    until(lambda: all(abs(p - q) <= 1 for p, q in zip(outer(), (left, top, half, height))), str(outer()))
+    assert hypr('dispatch', 'regulus:tile', 'somewhere') != 'ok'
+    return '左右半屏、铺满与四角贴靠，拖开恢复大小，经过边缘不误触，菜单命令尺寸一致'
+
+
+if __name__ == '__main__':
+    args = sys.argv[1:]
+    if args[:1] != ['--inside']:
+        bad = set(args) - set(SEGMENTS)
+        sys.exit('没有这个分段：' + ' '.join(bad) if bad else outside(args or SEGMENTS))
+    if os.environ.get('REGULUS_LAB') != 'inside':
+        sys.exit('需要隔离会话')
+    hypr('keyword', 'animations:enabled', '0')
+    print('通过 ' + globals()[args[1]](), flush=True)

@@ -1,0 +1,704 @@
+#!/usr/bin/python3
+"""桥接协议回归。每段在独立的 tools/lab 会话中运行，只使用合成目录与私有套接字。
+
+  tests/bridge            并行运行全部分段
+  tests/bridge files work 只运行指定分段
+
+wl-clipboard 尚未进入构建目录时，用 REGULUS_TOOLS 指定其程序所在目录。
+"""
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import subprocess as sp
+import sys
+import threading
+import time
+
+sys.dont_write_bytecode = True
+base = Path(__file__).resolve().parents[1]
+SEGMENTS = ('core', 'panels', 'files', 'nautilus', 'clip', 'displays', 'capture')
+
+
+def outside(names):
+    """在各自的隔离会话中执行，同时最多三段。"""
+    unknown = set(names) - set(SEGMENTS)
+    if unknown:
+        sys.exit('没有这个分段：' + ' '.join(unknown))
+    gate, results = threading.Semaphore(3), {}
+
+    def one(name):
+        with gate:
+            begun = time.monotonic()
+            try:
+                done = sp.run([base / 'tools/lab', base / 'tests/bridge', '--inside', name, os.environ.get('REGULUS_TOOLS', '')],
+                              capture_output=True, text=True, errors='replace', timeout=75,
+                              env={**os.environ, 'REGULUS_CONFIG': str(base / 'config/hyprland.conf')})
+                results[name] = done.returncode, done.stdout + done.stderr, time.monotonic() - begun
+            except sp.TimeoutExpired as error:
+                results[name] = 1, (error.stdout or b'').decode('utf-8', 'replace') + '\n超时', time.monotonic() - begun
+
+    threads = [threading.Thread(target=one, args=(n,)) for n in names]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    failed = 0
+    for name in names:
+        code, text, spent = results[name]
+        note = next((line for line in text.splitlines() if line.startswith(('通过 ', '跳过 '))), '')
+        good = not code and note
+        failed += not good
+        print(f"{name:9s} {note[:2] if good else '失败'}  {spent:4.1f} 秒  {note[3:]}")
+        if not good:
+            print('\n'.join(line for line in text.splitlines() if 'ld.so' not in line)[-5000:])
+    return bool(failed)
+
+
+class Bridge:
+    """启动真实桥接进程，按协议收发。"""
+
+    def __init__(self, **env):
+        self.events = []
+        self.cond = threading.Condition()
+        self.errors = open(home / 'bridge.log', 'w')
+        self.process = sp.Popen([str(base / 'bridge.py')], stdin=sp.PIPE, stdout=sp.PIPE, stderr=self.errors, text=True,
+                                env={**os.environ, **env})
+        self.addr = f"{runtime}/rg-{os.environ['HYPRLAND_INSTANCE_SIGNATURE'][-32:]}.sock"
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        threading.Thread(target=self._read, daemon=True).start()
+        self.wait('settings', timeout=6)
+
+    def _read(self):
+        for line in self.process.stdout:
+            with self.cond:
+                self.events.append((time.monotonic(), json.loads(line)))
+                self.cond.notify_all()
+
+    def mark(self):
+        return len(self.events)
+
+    def send(self, key, value=None):
+        """返回发送前的位置，供 wait 只看之后的事件。"""
+        at = self.mark()
+        self.process.stdin.write(json.dumps(dict(key=key, value=value), ensure_ascii=False) + '\n')
+        self.process.stdin.flush()
+        return at
+
+    def press(self, text):
+        at = self.mark()
+        self.sock.sendto(text.encode(), self.addr)
+        return at
+
+    def wait(self, field, test=lambda value: True, since=0, timeout=4):
+        end = time.monotonic() + timeout
+        with self.cond:
+            while True:
+                for _, event in self.events[since:]:
+                    if field in event and test(event[field]):
+                        return event[field]
+                left = end - time.monotonic()
+                if left <= 0 or self.process.poll() is not None:
+                    recent = [e for _, e in self.events[since:]][-6:]
+                    raise AssertionError(f'未收到 {field}，之后的事件：{json.dumps(recent, ensure_ascii=False)[:1500]}\n'
+                                         + (home / 'bridge.log').read_text()[-1500:])
+                self.cond.wait(left)
+
+    def whole(self, field, since=0):
+        return next(e for _, e in self.events[since:] if field in e)
+
+    def quiet(self, field, since, seconds=.5):
+        time.sleep(seconds)
+        found = [e[field] for _, e in self.events[since:] if field in e]
+        assert not found, (field, found[:2])
+
+    def stop(self):
+        self.process.stdin.close()
+        code = self.process.wait(6)
+        text = (home / 'bridge.log').read_text()
+        assert code == 0 and 'Traceback' not in text and 'CRITICAL' not in text, (code, text[-2500:])
+        assert not os.path.lexists(self.addr), '套接字未清理'
+        for folder in ('preview', 'capture', 'clip'):
+            assert not list((runtime / 'regulus' / folder).glob('*')), folder + ' 缓存未清理'
+
+
+def fixtures():
+    sys.path.insert(0, str(base / 'tests'))
+    import fixtures
+    fixtures.main(home / 'Documents/科研')
+    return home / 'Documents/科研'
+
+
+def cpu(pid):
+    fields = Path(f'/proc/{pid}/stat').read_text().rpartition(')')[2].split()
+    return (int(fields[11]) + int(fields[12])) / os.sysconf('SC_CLK_TCK')
+
+
+def core():
+    # 旧版设置文件里自动写入的“放大”按新默认处理，用户改过的其他项保留
+    old = home / '.local/state/regulus/settings.json'
+    old.parent.mkdir(parents=True, exist_ok=True)
+    kept = old.read_text() if old.exists() else None
+    old.write_text(json.dumps({'dockSize': 'small', 'zoom': False}))
+    b = Bridge()
+    past = b.events[0][1]['settings']
+    assert past['zoom'] is True and past['minIcon'] is True and past['dockSize'] == 'small', past
+    assert b.wait('settings', lambda s: s['zoom'] is False, b.send('zoom', False))['minIcon'] is True
+    b.stop()
+    b = Bridge()
+    assert b.events[0][1]['settings']['zoom'] is False, '用户关闭放大后没有保留'
+    b.stop()
+    old.unlink() if kept is None else old.write_text(kept)
+    b = Bridge()
+    first = b.events[0][1]['settings']
+    assert first['clipboard'] is False and first['pins'] is None and first['dock'] == 'pin' and first['terminal'] == 'match', first
+    info = b.wait('hardware', lambda h: h['strength'] == 82 and h['source'] == 'auto')
+    assert info['mic'] == dict(volume=68, muted=False) and info['fullUntil'] == 0
+    # 首次请求的响应时间
+    slowest = 0
+    for key in ('recent', 'versions'):
+        t = time.monotonic()
+        b.wait(key, since=b.send(key))
+        slowest = max(slowest, time.monotonic() - t)
+    assert slowest < 1, slowest
+    b.wait('versions', lambda v: v['ubuntu']['updates'] == 2 and v['ubuntu']['security'] == 1)
+    assert b.wait('doctor')['items'] if b.send('doctor') else True
+    # 第二个实例只请求刷新，不抢占
+    again = sp.run([base / 'bridge.py'], capture_output=True, stdin=sp.DEVNULL, timeout=5)
+    assert again.returncode == 0 and not again.stdout and b.process.poll() is None
+    # 设置：取值核对、保存、外部改动不覆盖
+    pins = ['org.gnome.Nautilus', 'google-chrome.desktop']
+    assert b.wait('settings', lambda s: s['pins'] == pins, b.send('pins', pins))
+    at = b.mark()
+    for key, value in (('pins', ['a/b']), ('pins', ['a', 'a']), ('dockSize', 'huge'), ('quiet', 1), ('theme', None), ('wallpaper', '/etc/passwd')):
+        b.send(key, value)
+        time.sleep(.05)
+    b.quiet('settings', at, .3)
+    b.wait('settings', lambda s: s['quiet'] is True, b.send('quiet', True))
+    file = home / '.local/state/regulus/settings.json'
+    assert file.stat().st_mode & 0o777 == 0o600 and json.loads(file.read_text())['pins'] == pins
+    file.write_text(json.dumps({'theme': 'dark'}))
+    b.wait('message', lambda m: '已被修改' in m, b.send('theme', 'light'))
+    assert json.loads(file.read_text()) == {'theme': 'dark'}
+    # 快速按键合并为最终值，静音与零音量分开
+    at = b.press('vol+')
+    for _ in range(39):
+        b.press('vol-')
+    pressed = time.monotonic()
+    b.wait('hud', lambda h: h == dict(kind='volume', value=0, muted=False), at)
+    pressed = time.monotonic() - pressed
+    assert pressed < .15, pressed
+    b.wait('hud', lambda h: h == dict(kind='volume', value=0, muted=True), b.press('mute'))
+    b.wait('hud', lambda h: h == dict(kind='volume', value=5, muted=False), b.press('vol+'))
+    b.wait('hud', lambda h: h == dict(kind='mic', value=68, muted=True), b.press('mic'))
+    b.wait('hardware', lambda h: h['mic']['muted'] and h['volume'] == 5, at)
+    b.wait('hud', lambda h: h == dict(kind='brightness', value=76, muted=False), b.press('bright+'))
+    # 外壳动作与手势
+    for name in ('clipboard', 'capture', 'preview', 'switcher', 'switcher-back', 'lock', 'quickterm', 'dock', 'grid'):
+        assert b.wait('command', since=b.press(name)) == name
+    b.quiet('command', b.press('rm -rf'), .1)
+    assert b.wait('gesture', since=b.press('dock 7 begin')) == ['dock', 1, 'begin']
+    at = b.mark()
+    for i in range(60):
+        b.press(f'dock {i / 60} move')
+    assert b.wait('gesture', since=b.press('dock .9 end')) and sum('gesture' in e for _, e in b.events[at:]) < 12
+    # 异常输入不影响后续请求
+    for junk in ('{', '[]', '"x"', 'null', '{"key":["x"]}', '{"key":"preview.page","value":3}', '{"key":"capture.export","value":{}}',
+                 '{"key":"paper.find","value":[]}', '{"key":"clip.copy","value":null}', '{"key":"audio.output","value":{"a":1}}',
+                 '{"key":"watch","value":7}'):
+        b.process.stdin.write(junk + '\n')
+    b.process.stdin.write('{"key":"files","value":"' + 'x' * 300000 + '"}\n')
+    b.process.stdin.flush()
+    b.wait('files', lambda f: f == [], timeout=5)
+    # 供电策略沿用
+    b.press('test ' + json.dumps(dict(key='simulate', value=dict(ac=False, battery=60, charging='Discharging'))))
+    b.wait('hardware', lambda h: h['profile'] == 'balanced' and not h['ac'])
+    b.wait('hardware', lambda h: h['source'] == 'manual' and h['profile'] == 'power-saver', b.send('profile', 'power-saver'))
+    # 空闲：没有事件输出，几乎不占用处理器
+    time.sleep(.6)
+    at, begun = b.mark(), cpu(b.process.pid)
+    time.sleep(6)
+    spent = cpu(b.process.pid) - begun
+    quiet = [e for _, e in b.events[at:]]
+    assert not quiet and spent < .08, (spent, quiet)
+    b.stop()
+    # 只读模式读取真实硬件，任何写入都被拒绝
+    b = Bridge(REGULUS_READONLY='1')
+    b.wait('hardware', lambda h: 'strength' in h and 'health' in h, timeout=8)
+    b.wait('message', lambda m: '仅可在本机活动' in m, b.send('volume', 40))
+    b.wait('message', lambda m: '仅可在本机活动' in m, b.press('bright-'))
+    b.stop()
+    return f'设置、40 次连按后 {pressed * 1000:.0f} 毫秒到达最终值、异常输入、供电策略；首次请求 {slowest * 1000:.0f} 毫秒，空闲 6 秒占用处理器 {spent * 1000:.0f} 毫秒且无输出'
+
+
+def panels():
+    b = Bridge()
+    b.quiet('audio', 0, .2)
+    at = b.send('watch', ['audio', 'network', 'bluetooth', 'media', 'displays'])
+    sound = b.wait('audio', since=at)
+    assert [o['current'] for o in sound['outputs']] == [True, False, False] and not sound['outputs'][2]['available']
+    assert b.wait('network', since=at)['state'] == 'connected' and b.wait('displays', since=at)['mode'] == 'single'
+    b.wait('devices', since=at)
+    b.wait('media', lambda m: m is None, at)
+    # 输出切换与不可用项
+    b.wait('audio', lambda a: a['outputs'][1]['current'] and not a['outputs'][0]['current'], b.send('audio.output', 52))
+    b.wait('message', lambda m: '不可用' in m, b.send('audio.output', 43))
+    b.wait('message', lambda m: '重新选择' in m, b.send('audio.output', 999))
+    # 网络：已保存、开放、需要密码、失败
+    rows = {r['ssid']: r for r in b.wait('network')['list']}
+    at = b.send('network.connect', rows['示例校园网']['id'])
+    b.wait('network', lambda n: n['state'] == 'connecting' and n['ssid'] == '示例校园网', at)
+    b.wait('network', lambda n: n['state'] == 'connected' and n['ssid'] == '示例校园网', at)
+    b.wait('message', lambda m: '需要密码' in m, b.send('network.connect', rows['示例会议室']['id']))
+    b.send('simulate.network', dict(fail=True))
+    at = b.send('network.connect', rows['示例访客网络']['id'])
+    b.wait('message', lambda m: '未能加入“示例访客网络”' in m, at)
+    b.wait('network', lambda n: n['state'] == 'disconnected', at)
+    at = b.send('simulate.network', dict(state='off'))
+    b.wait('network', lambda n: n['state'] == 'off' and n['list'] == [], at)
+    # 蓝牙
+    at = b.send('bluetooth.connect', '/sim/mouse')
+    b.wait('devices', lambda d: any(r['state'] == 'connecting' for r in d['list']), at)
+    b.wait('devices', lambda d: any(r['id'] == '/sim/mouse' and r['state'] == 'connected' for r in d['list']), at)
+    b.wait('message', lambda m: '尚未配对' in m, b.send('bluetooth.connect', '/sim/other'))
+    b.send('simulate.bluetooth', dict(fail=True))
+    b.wait('message', lambda m: '没有回应' in m, b.send('bluetooth.connect', '/sim/keyboard'))
+    # 硬件读数：只在面板打开时推送，走势按时间排列
+    shown = ['audio', 'network', 'bluetooth', 'media', 'displays']
+    seen = b.wait('sensors', since=b.send('watch', [*shown, 'sensors']))
+    assert seen['cpu']['use'] == 23 and len(seen['cpu']['top']) == 3 and seen['power']['watts'] == 6.8, seen
+    ages = [p[0] for p in seen['trail']['heat']]
+    assert len(ages) > 10 and ages == sorted(ages, reverse=True) and max(ages) <= 300, ages
+    b.wait('sensors', lambda d: d['heat']['cpu'] == 91, b.send('simulate.sensors', dict(heat=dict(cpu=91))))
+    b.send('watch', shown)
+    time.sleep(.2)
+    b.quiet('sensors', b.mark(), 2.5)
+    # 真实内核接口：单位与范围合理，第二次起给出速率
+    sys.path.insert(0, str(base))
+    from system.sensors import System
+    real = System()
+    real.full()
+    time.sleep(.3)
+    now = real.full()
+    assert 0 <= now['cpu']['use'] <= 100 and 0 < now['memory']['used'] < now['memory']['total'], now['memory']
+    assert now['net']['down'] is not None and now['disk']['write'] is not None and 0 < now['disk']['free'] <= now['disk']['total']
+    assert all(v is None or 0 < v < 120 for v in (now['heat']['cpu'], now['heat']['disk'])), now['heat']
+    # 外接显示器的合成数据
+    b.wait('message', lambda m: '没有检测到外接' in m, b.send('display.mode', 'mirror'))
+    b.wait('displays', lambda d: d['mode'] == 'extend', b.send('simulate.displays', dict(outer=True)))
+    b.wait('displays', lambda d: d['mode'] == 'external' and not d['outputs'][0]['active'], b.send('display.mode', 'external'))
+    at = b.send('simulate.displays', dict(outer=False))
+    b.wait('displays', lambda d: d['mode'] == 'single' and d['outputs'][0]['active'], at)
+    # 真实会话总线上的合成播放器
+    at = b.mark()
+    player = sp.Popen([sys.executable, base / 'tests/bridge', '--player'], stdout=sp.PIPE, text=True)
+    try:
+        assert player.stdout.readline().strip() == '就绪'
+        song = b.wait('media', lambda m: m and m['title'] == '示例乐曲', at)
+        assert song['app'] == '合成播放器' and song['artist'] == '甲、乙' and song['playing'] and song['art'] is None and not song['previous'], song
+        b.wait('media', lambda m: m and not m['playing'], b.send('media', 'toggle'))
+        b.wait('media', lambda m: m and m['title'] == '第二首', b.press('next'))
+        at = b.mark()
+    finally:
+        player.terminate()
+        player.wait(3)
+    b.wait('media', lambda m: m is None, at)
+    # 关闭面板后不再推送
+    b.send('watch', [])
+    time.sleep(.3)
+    at = b.mark()
+    b.send('simulate.audio', dict(inputs=[]))
+    b.send('simulate.network', dict(state='connected'))
+    b.quiet('audio', at, .5)
+    b.quiet('network', at, 0)
+    b.stop()
+    return '声音、网络、蓝牙的切换与失败提示，合成外接屏自动还原，MPRIS 真实总线，关闭面板后停止推送'
+
+
+def player():
+    """会话总线上的合成播放器，供 panels 分段使用。"""
+    from gi.repository import Gio, GLib
+    face = 'org.mpris.MediaPlayer2.Player'
+    xml = f'''<node><interface name="org.mpris.MediaPlayer2"><property name="Identity" type="s" access="read"/></interface>
+    <interface name="{face}"><method name="PlayPause"/><method name="Next"/><method name="Previous"/>
+    <property name="PlaybackStatus" type="s" access="read"/><property name="Metadata" type="a{{sv}}" access="read"/>
+    <property name="CanGoNext" type="b" access="read"/><property name="CanGoPrevious" type="b" access="read"/></interface></node>'''
+    state = dict(playing=True, title='示例乐曲')
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+
+    def value(name):
+        return {'Identity': GLib.Variant('s', '合成播放器'), 'CanGoNext': GLib.Variant('b', True), 'CanGoPrevious': GLib.Variant('b', False),
+                'PlaybackStatus': GLib.Variant('s', 'Playing' if state['playing'] else 'Paused'),
+                'Metadata': GLib.Variant('a{sv}', {'xesam:title': GLib.Variant('s', state['title']), 'xesam:artist': GLib.Variant('as', ['甲', '乙']),
+                                                  'mpris:artUrl': GLib.Variant('s', 'https://example.invalid/a.png')})}[name]
+
+    def call(_, sender, path, interface, method, args, reply):
+        if method == 'PlayPause':
+            state['playing'] = not state['playing']
+        elif method == 'Next':
+            state['title'] = '第二首'
+        reply.return_value(None)
+        bus.emit_signal(None, path, 'org.freedesktop.DBus.Properties', 'PropertiesChanged',
+                        GLib.Variant('(sa{sv}as)', (face, {n: value(n) for n in ('PlaybackStatus', 'Metadata')}, [])))
+
+    for part in Gio.DBusNodeInfo.new_for_xml(xml).interfaces:
+        bus.register_object('/org/mpris/MediaPlayer2', part, call, lambda _, sender, path, interface, name: value(name), None)
+    Gio.bus_own_name_on_connection(bus, 'org.mpris.MediaPlayer2.synthetic', Gio.BusNameOwnerFlags.NONE,
+                                   lambda *_: print('就绪', flush=True), None)
+    GLib.MainLoop().run()
+
+
+def files():
+    lab = fixtures()
+    outer = home / '无关.txt'
+    outer.write_text('范围外')
+    (lab / '链接.txt').symlink_to(outer)
+    (lab / '.隐藏.txt').write_text('x')
+    (lab / '坏.pdf').write_bytes(b'%PDF-1.4\nbroken')
+    (lab / '长行.txt').write_text('甲' * 9000)
+    (lab / '旧编码.txt').write_bytes('中文内容 GBK'.encode('gbk'))
+    (lab / '二进制.log').write_bytes(bytes(range(256)) * 40)
+    b = Bridge()
+    begun = time.monotonic()
+    found = b.wait('files', lambda f: len(f) == 4, b.send('files', '样品'))
+    first = time.monotonic() - begun
+    assert b.whole('files')['query'] == '样品' and found[0]['kind'] == 'image' and found[0]['folder'] in ('图表', '科研')
+    spent = []
+    for word in ('光', '光谱', '光谱分', '.csv', 'analyze', '不存在的词'):
+        begun = time.monotonic()
+        b.wait('files', since=b.send('files', word))
+        spent.append(time.monotonic() - begun)
+    assert max(spent) < .05, spent
+    for word in ('链接', '隐藏', '无关'):
+        assert b.wait('files', since=b.send('files', word)) == [], word
+    assert len(b.wait('recent', since=b.send('recent'))) == 8
+    # 范围外、链接、上级跳转
+    for path in (str(outer), str(lab / '链接.txt'), f'{lab}/../../无关.txt', '/etc/passwd', 'x', 5):
+        b.wait('message', lambda m: '只能使用' in m or '无效' in m, b.send('preview', path))
+        b.wait('message', lambda m: '只能使用' in m or '无效' in m, b.send('open', path))
+
+    # 各类预览
+    def show(name):
+        return b.wait('preview', lambda p: p and p['name'] == name, b.send('preview', str(lab / name)))
+
+    paper = show('光谱分析.pdf')
+    assert paper['pages'] == 4 and paper['kind'] == 'pdf' and paper['origin'] == 'shell' and paper['width'] == 595
+    table = show('观测记录.csv')
+    assert table['columns'][0] == '波长 (nm)' and len(table['rows']) == 160 and not table['truncated']
+    assert '实验笔记' in show('实验笔记.md')['text'] and show('样品图像.png')['width'] == 1600
+    assert show('旧编码.txt')['text'] == '中文内容 GBK'
+    long = show('长行.txt')
+    assert long['truncated'] and len(long['text']) < 4100
+    assert '损坏' in show('坏.pdf')['error'] and '不是可以预览的文本' in show('二进制.log')['error'] and show('图表')['count'] == 3
+    # 页面栅格化与缓存
+    ask = dict(path=str(lab / '光谱分析.pdf'), page=2, width=1000)
+    begun = time.monotonic()
+    page = b.wait('page', since=b.send('preview.page', ask))
+    raster = time.monotonic() - begun
+    assert page['width'] == 1040 and Path(page['image']).read_bytes()[:4] == b'\x89PNG' and Path(page['image']).stat().st_mode & 0o77 == 0, page
+    begun = time.monotonic()
+    b.wait('page', since=b.send('preview.page', ask))
+    assert time.monotonic() - begun < .05
+    assert '无法显示' in b.wait('page', since=b.send('preview.page', {**ask, 'page': 99}))['error']
+    # 同文件夹切换
+    b.wait('preview', lambda p: p['name'] == '样品-2.png', b.send('preview', str(lab / '图表/样品-2.png')))
+    b.wait('preview', lambda p: p['name'] == '样品-3.png', b.send('preview.step', 1))
+    b.wait('preview', lambda p: p['name'] == '样品-2.png', b.send('preview.step', -1))
+    # 查找
+    at = b.send('paper.find', dict(path=str(lab / '光谱分析.pdf'), text='强度最高'))
+    hits = b.wait('found', since=at)
+    assert {h['page'] for h in hits} == {1, 2, 3, 4} and b.whole('found', at)['readable']
+    # 阅读器打开到指定页，再次打开时替换上次的窗口，不堆积
+    windows = lambda: [c for c in json.loads(sp.check_output(['hyprctl', '-j', 'clients'], text=True)) if 'Papers' in c['class']]
+    b.send('paper.open', dict(path=str(lab / '光谱分析.pdf'), page=3))
+    old = wait_window('Papers')
+    b.send('paper.open', dict(path=str(lab / '光谱分析.pdf'), page=4))
+    end = time.monotonic() + 6
+    while time.monotonic() < end and [c['pid'] for c in windows()] in ([], [old['pid']]):
+        time.sleep(.1)
+    time.sleep(.4)
+    assert len(windows()) == 1 and windows()[0]['pid'] != old['pid'], windows()
+    b.stop()
+    sp.run(['hyprctl', 'dispatch', 'closewindow', 'class:org.gnome.Papers'], stdout=sp.DEVNULL)
+    return (f'首次搜索 {first * 1000:.0f} 毫秒，后续最长 {max(spent) * 1000:.0f} 毫秒，单页渲染 {raster * 1000:.0f} 毫秒；'
+            '越界、链接、损坏文件均有说明，可查找并打开到指定页')
+
+
+def nautilus():
+    lab = fixtures()
+    b = Bridge()
+    for _ in range(60):
+        names = sp.run(['busctl', '--user', '--no-pager', 'list'], capture_output=True, text=True).stdout
+        row = next((line for line in names.splitlines() if line.startswith('org.gnome.NautilusPreviewer ')), '')
+        if str(b.process.pid) in row.split():
+            break
+        time.sleep(.05)
+    else:
+        raise AssertionError('预览服务未注册：' + row)
+    manager = sp.Popen(['nautilus', str(lab / '图表')], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+    try:
+        wait_window('org.gnome.Nautilus')
+        time.sleep(1.2)
+        at = b.mark()
+        key('Home', 'space')
+        first = b.wait('preview', lambda p: p and p['origin'] == 'manager', at, 5)
+        assert first['name'].startswith('样品-') and b.whole('preview', at)['command'] == 'preview', first
+        second = b.wait('preview', lambda p: p and p['name'] != first['name'], b.send('preview.step', 1))
+        assert second['name'].startswith('样品-')
+        b.wait('preview', lambda p: p and p['name'] == first['name'], b.send('preview.step', -1))
+        # 方向键直接作用于文件管理器时，预览同步更新
+        b.wait('preview', lambda p: p and p['name'] == second['name'], key('Right', bridge=b))
+        # 再按空格由文件管理器关闭
+        b.wait('preview', lambda p: p is None, key('space', bridge=b))
+        # 外壳关闭后，选中项变化不再触发
+        b.wait('preview', lambda p: p and p['origin'] == 'manager', key('space', bridge=b))
+        b.send('preview.close')
+        time.sleep(.3)
+        b.quiet('preview', key('Left', bridge=b), .5)
+        # 重命名输入框中的空格属于文字输入
+        key('F2')
+        time.sleep(.6)
+        at = b.mark()
+        sp.run(['wtype', '-s', '120', '-d', '30', 'a b'], check=True, timeout=5)
+        b.quiet('preview', at, .5)
+        key('Escape')
+    finally:
+        manager.terminate()
+        manager.wait(5)
+    b.stop()
+    return f'真实文件管理器按空格传来 {first["name"]}，方向键切换到 {second["name"]}，关闭后不再触发，重命名输入不受影响'
+
+
+def key(*names, bridge=None):
+    at = bridge.mark() if bridge else 0
+    for name in names:
+        # 新建的虚拟键盘要先送达键位表，立即按键会丢失第一次。
+        sp.run(['wtype', '-s', '120', '-k', name], check=True, timeout=5)
+        time.sleep(.15)
+    return at
+
+
+def wait_window(name, seconds=12):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        for c in json.loads(sp.check_output(['hyprctl', '-j', 'clients'], text=True)):
+            if name in c['class']:
+                return c
+        time.sleep(.1)
+    raise AssertionError('窗口未出现 ' + name)
+
+
+def clip():
+    import fcntl
+    import shutil
+    if not shutil.which('wl-paste'):
+        print('跳过 缺少 wl-clipboard，请先运行 tools/rebuild 或设置 REGULUS_TOOLS')
+        sys.exit()
+
+    def copy(data, *args):
+        sp.run(['wl-copy', *args], input=data.encode() if isinstance(data, str) else data,
+               stdout=sp.DEVNULL, stderr=sp.DEVNULL, check=True, timeout=4)
+
+    def copied(data, *args):
+        at = b.mark()
+        copy(data, *args)
+        return at
+
+    def paste(*args):
+        return sp.run(['wl-paste', '--no-newline', *args], capture_output=True, timeout=4).stdout
+
+    def texts(c):
+        return [i['text'] for i in c.get('items', ())]
+
+    copy('开启之前复制的内容')
+    b = Bridge()
+    at = b.send('watch', ['clip'])
+    assert b.wait('clip', lambda c: 'items' in c, at) == dict(on=False, paused=False, items=[], query='')
+    copy('关闭时复制')
+    b.quiet('clip', b.mark(), .4)
+    at = b.send('clipboard', True)
+    assert texts(b.wait('clip', lambda c: c['on'], at)) == []
+    time.sleep(.6)
+    b.wait('clip', lambda c: texts(c) == ['第一条'], copied('第一条'))
+    b.wait('clip', lambda c: texts(c) == ['第二条 ABC\n两行', '第一条'], copied('第二条 ABC\n两行'))
+    # 重复内容移到最前，不新增
+    last = b.wait('clip', lambda c: texts(c) == ['第一条', '第二条 ABC\n两行'], copied('第一条'))
+    assert last['items'][1]['lines'] == 2 and last['items'][1]['kind'] == 'text'
+    # 敏感标记
+    at = b.mark()
+    sensitive = sp.Popen([sys.executable, base / 'tests/bridge', '--secret'], stdout=sp.PIPE, stderr=sp.DEVNULL, text=True)
+    assert sensitive.stdout.readline().strip() == '就绪'
+    b.quiet('clip', at, .7)
+    kinds = paste('--list-types').decode()
+    assert 'x-kde-passwordManagerHint' in kinds and b'secret-synthetic' in paste(), kinds
+    sensitive.terminate()
+    sensitive.wait(3)
+    # 图片与文件
+    lab = fixtures()
+    sample = (lab / '图表/样品-1.png').read_bytes()
+    row = b.wait('clip', lambda c: c['items'] and c['items'][0]['kind'] == 'image', copied(sample, '--type', 'image/png'))['items'][0]
+    assert Path(row['image']).read_bytes() == sample and Path(row['image']).stat().st_mode & 0o777 == 0o600
+    row = b.wait('clip', lambda c: c['items'][0]['kind'] == 'files', copied((lab / '引用.bib').as_uri() + '\r\n', '--type', 'text/uri-list'))['items'][0]
+    assert row['text'] == str(lab / '引用.bib')
+    b.wait('copied', since=b.send('clip.copy', dict(id=row['id'], plain=True)))
+    assert paste('--type', 'text/plain').decode() == str(lab / '引用.bib')
+    # 搜索、置顶、清空
+    assert texts(b.wait('clip', lambda c: c['query'] == 'abc', b.send('clip.find', 'abc'))) == ['第二条 ABC\n两行']
+    rows = b.wait('clip', lambda c: c['query'] == '', b.send('clip.find', ''))['items']
+    keep = next(r for r in rows if r['text'] == '第一条')
+    b.wait('clip', lambda c: c['items'][0]['id'] == keep['id'] and c['items'][0]['pinned'], b.send('clip.pin', keep['id']))
+    store = home / '.local/state/regulus/clipboard.json'
+    assert store.stat().st_mode & 0o777 == 0o600 and '第二条' not in store.read_text()
+    b.wait('clip', lambda c: texts(c) == ['第一条'], b.send('clip.clear'))
+    b.wait('copied', since=b.send('clip.copy', dict(id=keep['id'])))
+    assert paste().decode() == '第一条'
+    # 暂停期间复制的内容，恢复后也不补录
+    b.wait('clip', lambda c: c['paused'], b.send('clip.pause', True))
+    copy('暂停期间')
+    time.sleep(.3)
+    b.wait('clip', lambda c: not c['paused'], b.send('clip.pause', False))
+    time.sleep(1.1)
+    assert texts([e['clip'] for _, e in b.events if 'clip' in e][-1]) == ['第一条']
+    b.wait('clip', lambda c: '恢复之后' in texts(c), copied('恢复之后'))
+    # 锁屏时隐藏
+    with open(runtime / 'hypr' / os.environ['HYPRLAND_INSTANCE_SIGNATURE'] / 'regulus-lock', 'w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        b.wait('clip', lambda c: c.get('hidden'), b.press('locked'))
+        copy('锁屏期间')
+        time.sleep(.4)
+    shown = b.wait('clip', lambda c: not c.get('hidden'), b.press('unlocked'))
+    assert '锁屏期间' not in texts(shown)
+    # 面板关闭后不再交出内容，关闭采集后清空
+    b.send('watch', [])
+    time.sleep(.2)
+    b.quiet('clip', copied('面板关闭时'), .5)
+    b.send('clipboard', False)
+    b.wait('clip', lambda c: not c['on'] and 'items' not in c)
+    time.sleep(.2)
+    assert not sp.run(['pgrep', '-P', str(b.process.pid), '-x', 'wl-paste'], capture_output=True, text=True).stdout, '监视进程未结束'
+    b.stop()
+    assert store.is_file()
+    return '默认关闭；开启前、暂停与锁屏期间不记录，敏感标记跳过，图片与文件，搜索，置顶 0600，锁屏隐藏'
+
+
+def secret():
+    """以密码管理器的方式提供剪贴板内容，附带保密标记。"""
+    import gi
+    gi.require_version('Gtk', '4.0')
+    from gi.repository import Gdk, GLib, Gtk
+    Gtk.init()
+    window = Gtk.Window(title='合成密码管理器', default_width=200, default_height=100)
+    window.present()
+
+    def offer():
+        parts = [Gdk.ContentProvider.new_for_bytes(kind, GLib.Bytes.new(data)) for kind, data in
+                 (('text/plain;charset=utf-8', b'secret-synthetic'), ('text/plain', b'secret-synthetic'), ('x-kde-passwordManagerHint', b'secret'))]
+        window.get_clipboard().set_content(Gdk.ContentProvider.new_union(parts))
+        GLib.timeout_add(150, lambda: print('就绪', flush=True))
+        return False
+
+    GLib.timeout_add(700, offer)
+    GLib.MainLoop().run()
+
+
+def displays():
+    os.environ.update(REGULUS_DISPLAYS='real', REGULUS_INTERNAL='RG')
+
+    def monitors():
+        return {m['name']: m for m in json.loads(sp.check_output(['hyprctl', '-j', 'monitors', 'all'], text=True))}
+
+    # 隔离会话自带的宿主窗口不参与测试
+    for name in [n for n in monitors() if n != 'RG']:
+        sp.run(['hyprctl', 'output', 'remove', name], stdout=sp.DEVNULL)
+    time.sleep(.3)
+    b = Bridge()
+    first = b.wait('displays', since=b.send('watch', ['displays']))
+    assert first['mode'] == 'single' and first['outputs'][0]['internal'] and first['outputs'][0]['label'] == '内建显示屏', first
+    b.wait('message', lambda m: '没有检测到外接' in m, b.send('display.mode', 'mirror'))
+    at = b.mark()
+    sp.run(['hyprctl', 'output', 'create', 'headless', 'EXT'], check=True, stdout=sp.DEVNULL)
+    b.wait('displays', lambda d: d['mode'] == 'extend' and len(d['outputs']) == 2, at)
+    b.wait('displays', lambda d: d['mode'] == 'mirror', b.send('display.mode', 'mirror'))
+    assert monitors()['EXT']['mirrorOf'] != 'none'
+    b.wait('displays', lambda d: d['mode'] == 'extend', b.send('display.mode', 'extend'))
+    b.wait('displays', lambda d: d['mode'] == 'external' and not d['outputs'][0]['active'], b.send('display.mode', 'external'))
+    b.send('watch', [])
+    time.sleep(.3)
+    # 仅外接时拔出，自动点亮内建屏
+    at = b.mark()
+    sp.run(['hyprctl', 'output', 'remove', 'EXT'], check=True, stdout=sp.DEVNULL)
+    b.wait('message', lambda m: '已恢复内建显示屏' in m, at, 6)
+    last = b.wait('displays', lambda d: d['mode'] == 'single', at)
+    rg = monitors()['RG']
+    assert last['outputs'][0]['active'] and not rg['disabled'] and (rg['width'], rg['height'], rg['scale']) == (2160, 1350, 1.5), rg
+    assert not (runtime / 'regulus/displays.json').exists()
+    b.stop()
+    return '虚拟外接屏的扩展、镜像、仅外接；拔出后内建屏按原模式恢复'
+
+
+def capture():
+    lab = fixtures()
+    import cairo
+    b = Bridge()
+    viewer = sp.Popen(['papers', str(lab / '光谱分析.pdf')], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+    try:
+        wait_window('Papers')
+        time.sleep(1)
+        rows = b.wait('windows', since=b.send('capture.windows'))
+        assert len(rows) == 1 and 'apers' in rows[0]['class'] and rows[0]['rect'][2] > 200, rows
+        shot = b.wait('capture', since=b.send('capture', dict(mode='window', rect=rows[0]['rect'])))
+        assert shot['scale'] == 1.5 and abs(shot['width'] - rows[0]['rect'][2] * 1.5) <= 1 and Path(shot['path']).stat().st_mode & 0o777 == 0o600, shot
+        whole = b.wait('capture', since=b.send('capture', dict(mode='screen', output='RG')))
+        assert (whole['width'], whole['height']) == (2160, 1350)
+        part = b.wait('capture', since=b.send('capture', dict(mode='region', rect=[100, 100, 200, 100])))
+        assert (part['width'], part['height']) == (300, 150)
+        b.wait('message', lambda m: '选区为空' in m, b.send('capture', dict(mode='region', rect=[1, 1, 0, 0])))
+    finally:
+        viewer.terminate()
+        viewer.wait(5)
+    # 遮盖后逐像素核对，范围内只剩实色
+    marks = [dict(kind='redact', rect=[100.4, 80.6, 300, 60.2], color='#202124'), dict(kind='arrow', width=8, **{'from': [500, 500], 'to': [700, 300]}),
+             dict(kind='text', at=[60, 400], text='标注 A', size=40)]
+    done = b.wait('exported', since=b.send('capture.export', dict(path=whole['path'], marks=marks, to='file')))
+    file = Path(done['file'])
+    image = cairo.ImageSurface.create_from_png(str(file))
+    data, stride = image.get_data(), image.get_stride()
+    seen = {bytes(data[y * stride + x * 4:y * stride + x * 4 + 3]) for y in range(80, 141) for x in range(100, 401)}
+    assert seen == {b'\x24\x21\x20'} and (done['width'], done['height']) == (2160, 1350), seen
+    assert file.parent == home / 'Pictures/Screenshots' and file.stat().st_size > 1000
+    # 文字与椭圆之间不得出现连线：改动只允许落在两者各自的范围内
+    pair = [dict(kind='text', at=[60, 400], text='标注 A', size=40), dict(kind='ellipse', rect=[900, 700, 200, 100], width=8)]
+    plain, drawn = [cairo.ImageSurface.create_from_png(b.wait('exported', since=b.send('capture.export', dict(path=whole['path'], marks=m, to='file')))['file']) for m in ([], pair)]
+    a, z, stride = bytes(plain.get_data()), bytes(drawn.get_data()), plain.get_stride()
+    gap = [y for y in range(1350) if a[y * stride + 420 * 4:y * stride + 880 * 4] != z[y * stride + 420 * 4:y * stride + 880 * 4]]
+    assert not gap and a != z, gap[:4]
+    # 同一秒内再次导出不覆盖
+    again = [b.wait('exported', since=b.send('capture.export', dict(path=whole['path'], crop=[0, 0, 100, 50], to='file'))) for _ in range(2)]
+    assert len({str(file), *(a['file'] for a in again)}) == 3 and again[0]['width'] == 100
+    # 只读目录：说明原因，原图与标注仍可重试
+    file.parent.chmod(0o500)
+    b.wait('message', lambda m: '只读' in m, b.send('capture.export', dict(path=whole['path'], marks=marks)))
+    assert Path(whole['path']).is_file()
+    file.parent.chmod(0o700)
+    b.wait('exported', since=b.send('capture.export', dict(path=whole['path'], marks=marks)))
+    b.wait('message', lambda m: '过期' in m, b.send('capture.export', dict(path=str(lab / '样品图像.png'))))
+    b.stop()
+    return '窗口、整屏、区域按物理像素截取，遮盖逐像素核对，重名加序号，只读目录说明原因并可重试'
+
+
+if __name__ == '__main__':
+    if '--inside' in sys.argv:
+        home, runtime = Path.home(), Path(os.environ['XDG_RUNTIME_DIR'])
+        assert os.environ['REGULUS_LAB'] == 'inside' and str(home).startswith('/tmp/rg.') and os.environ['WAYLAND_DISPLAY'] == 'wayland-2'
+        name = sys.argv[sys.argv.index('--inside') + 1]
+        if sys.argv[-1].startswith('/'):
+            os.environ['PATH'] = sys.argv[-1] + ':' + os.environ['PATH']
+        os.environ['PYTHONDONTWRITEBYTECODE'] = '1'
+        print('通过 ' + globals()[name](), flush=True)
+    elif '--player' in sys.argv:
+        player()
+    elif '--secret' in sys.argv:
+        secret()
+    else:
+        sys.exit(outside(sys.argv[1:] or SEGMENTS))

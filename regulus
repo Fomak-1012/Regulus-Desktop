@@ -1,0 +1,280 @@
+#!/usr/bin/python3
+"""版本化部署。仅管理一个已有归属记录的 Hyprland 入口。"""
+import argparse, datetime, fcntl, hashlib, json, os, re, shutil, stat, subprocess as sp, sys, tempfile
+from pathlib import Path
+
+os.umask(0o077)
+sys.dont_write_bytecode=True
+root=Path(__file__).resolve().parent
+home=Path.home()
+state=Path(os.getenv('XDG_STATE_HOME') or home/'.local/state')/'regulus'
+store=Path(os.getenv('XDG_DATA_HOME') or home/'.local/share')/'regulus/releases'
+config=Path(os.getenv('XDG_CONFIG_HOME') or home/'.config')
+target=config/'hypr/hyprland.conf'
+# GTK 用户样式指向会话运行目录。没有登录 Regulus 时目标不存在，GTK 视为没有自定义样式。
+runtime=Path(os.getenv('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}')/'regulus'
+styles={config/'gtk-4.0/gtk.css':runtime/'gtk4.css',config/'gtk-3.0/gtk.css':runtime/'gtk3.css'}
+journal=state/'installed.json'
+sha=lambda b: hashlib.sha256(b).hexdigest()
+def require(ok,message):
+    if not ok: raise RuntimeError(message)
+
+def payload():
+    out={}
+    require((root/'share/icons/Regulus/96/places/folder.png').is_file(), '缺少图标主题，请运行 tools/build')
+    require((root/"shell/core/readings.js").is_file(),"缺少本地拼音表，请运行 tools/build")
+    def add(file,name):
+        require(file.is_file() and not file.is_symlink(),f'缺少构建物 {name}，请运行 tools/rebuild')
+        out[name]=(file.read_bytes(),0o700 if os.access(file,os.X_OK) else 0o600)
+    for pat in ['shell/shell.qml','shell/Wallpaper.qml','shell/*/*.qml','shell/*/*.js','shell/*/*.qsb','shell/art/*.jpg','system/*.py',
+                'workflow/run','workflow/rules.conf','workflow/office.py','workflow/office.lock',
+                'config/*.conf','session','gestures/load','bridge.py','look/apply','look/env','look/keep','look/lock','look/*.css','look/fonts.conf',
+                'look/ghostty/*','look/office/*/data/*.xcu','look/glyph/*.svg','look/fcitx/classicui.conf','look/fcitx/Regulus-*/*','share/fonts/**/*','share/icons/**/*','share/xdg-desktop-portal/**/*']:
+        matches=[f for f in root.glob(pat) if f.is_file()]
+        require(matches,'缺少 '+pat)
+        for f in matches: add(f,str(f.relative_to(root)))
+    for pat in ('bin/quickshell','bin/hyprlock','bin/hyprland-dialog','bin/wl-copy','bin/wl-paste','share/applications/org.quickshell.desktop'):
+        add(root/'.build/runtime'/pat,pat)
+    for name in ('glass','frame','gestures'): add(root/f'.build/compositor/regulus-{name}.so',f'bin/regulus-{name}.so')
+    digest=hashlib.sha256()
+    for name,(b,m) in sorted(out.items()):
+        digest.update(f'{name} {m} {sha(b)}\n'.encode())
+    release=store/digest.hexdigest()[:16]
+    for name,(b,m) in list(out.items()):
+        if name.startswith('config/'):out[name]=(b.replace(b'@ROOT@',os.fsencode(release)),m)
+    return release,out
+
+def entry(release):
+    return f'# Regulus · {release.name}\nsource = {release}/config/hyprland.conf\n'.encode()
+
+def snapshot(file):
+    if file.is_symlink():return {'link':os.readlink(file)}
+    if not file.exists():return {'absent':True}
+    require(file.is_file(),'入口不是普通文件')
+    s=file.stat()
+    return {'digest':sha(file.read_bytes()),'mode':stat.S_IMODE(s.st_mode),'uid':s.st_uid,'gid':s.st_gid}
+
+def current():
+    if not journal.exists():return None
+    require(not journal.is_symlink(),'状态文件不能为符号链接')
+    j=json.loads(journal.read_text())
+    require(j['target']==str(target) and Path(j['release']).parent==store,'部署目录已变更，请核查状态')
+    return j
+
+def atomic(path,data,mode=0o600):
+    require(not path.is_symlink(),'拒绝改写符号链接')
+    path.parent.mkdir(parents=True,exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent,delete=False) as f:
+        try:
+            f.write(data);f.flush();os.fsync(f.fileno());os.chmod(f.name,mode);os.replace(f.name,path)
+        finally:Path(f.name).unlink(missing_ok=True)
+
+def write_json(file,data): atomic(file,(json.dumps(data,ensure_ascii=False,indent=2)+'\n').encode())
+def record(file,backup):
+    info=snapshot(file)
+    if 'absent' not in info:shutil.copy2(file,backup,follow_symlinks=False)
+    return info
+
+def linked(file): return file.is_symlink() and os.readlink(file)==str(styles[file])
+
+def link_styles():
+    """只在原位置为空时建立链接，已有的样式文件一律保留。"""
+    for file,to in styles.items():
+        if linked(file):continue
+        if os.path.lexists(file):
+            print('保留已有的',file,'，应用将只跟随深浅外观')
+            continue
+        file.parent.mkdir(parents=True,exist_ok=True)
+        file.symlink_to(to)
+
+def backup():
+    folder=state/'backups'/datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f')
+    folder.mkdir(parents=True)
+    write_json(folder/'before.json',{'entry':record(target,folder/'hyprland.conf'),'state':record(journal,folder/'installed.json'),
+        'styles':{str(f):{**snapshot(f),'folder':f.parent.is_dir()} for f in styles}})
+    return folder
+
+def restore(folder):
+    info=json.loads((folder/'before.json').read_text())
+    for name,path in [('entry',target),('state',journal)]:
+        desc=info[name]
+        file=folder/path.name
+        if 'absent' in desc:
+            require(not file.exists(),'备份与原始记录不符')
+        else: require(snapshot(file)==desc,'备份校验失败')
+    for name,path in [('entry',target),('state',journal)]:
+        desc=info[name]
+        file=folder/path.name
+        if 'absent' in desc: path.unlink(missing_ok=True)
+        elif 'link' in desc:
+            path.unlink(missing_ok=True);path.symlink_to(desc['link'])
+        else: atomic(path,file.read_bytes(),desc['mode'])
+    for file in styles:
+        desc=info.get('styles',{}).get(str(file),{'absent':True})
+        if desc.get('link')==str(styles[file]):
+            if not os.path.lexists(file): file.parent.mkdir(parents=True,exist_ok=True);file.symlink_to(styles[file])
+        elif linked(file):
+            file.unlink()
+            if desc.get('folder') is False and not any(file.parent.iterdir()): file.parent.rmdir()
+
+def verify_release(j):
+    d=Path(j['release'])
+    require(not d.is_symlink() and d.is_dir(),'缺少版本目录')
+    for name,expected in j['files'].items():
+        require(snapshot(d/name)==expected,'版本文件有改动 '+name+'，请先备份并使用 rollback')
+    config=(d/'config/hyprland.conf').read_text()
+    for line in config.splitlines():
+        if not line or line[0].isspace() or line.startswith(('#','}')): continue
+        # 0.53.3 解析器会静默忽略未知顶层键，校验本版本模板实际使用的键。
+        if '=' in line:
+            require(line.split('=')[0].strip() in ('monitor','env','exec-once','gesture','workspace','source','bind','bindm','bindl','bindel','binde','bindrnt'),'模板含未核准的顶层键')
+    process=sp.run(['Hyprland','--verify-config','-c',d/'config/hyprland.conf'],capture_output=True,text=True)
+    require(not process.returncode and 'Config error' not in process.stdout+process.stderr,'Hyprland 配置不兼容')
+    require('0.3.2' in sp.check_output([d/'bin/quickshell','--version'],text=True,stderr=sp.STDOUT),'Quickshell 版本不符')
+
+def preflight():
+    for p in (state,store,target.parent):
+        require(p.resolve()==p and not re.search(r'[^A-Za-z0-9_./-]',str(p)),'路径包含软链接、空白或不支持的字符')
+    require(os.geteuid()!=0,'仅支持普通用户')
+    for cmd in ('Hyprland','hyprctl','hypridle','fcitx5','ghostty','python3','wpctl','dbus-update-activation-environment','zsh'):
+        require(shutil.which(cmd),'缺少 '+cmd)
+    for f in ['/usr/share/wayland-sessions/hyprland.desktop','/usr/share/wayland-sessions/ubuntu.desktop','/usr/bin/start-hyprland','/usr/libexec/hyprpolkitagent','/usr/libexec/xdg-desktop-portal-hyprland']:
+        require(Path(f).is_file(),'缺少 '+f)
+    for p,v in [('libqt6core6t64','6.10.2'),('libqt6quick6','6.10.2')]:
+        require(sp.check_output(['dpkg-query','-W','-f=${Version}',p],text=True).startswith(v),'Qt 已变更，请重新验证并构建')
+    sp.run([root/'gestures/load','--check'],check=True)
+
+def check_entry(j):
+    if j: require(snapshot(target)==j['entry'],'登录配置已被改动，保留原件。可用 repair 备份后恢复受管入口')
+    else: require(not os.path.lexists(target),'检测到已有 Hyprland 配置，未取得归属记录，跳过覆盖')
+
+def apply(plan=False):
+    preflight()
+    j=current()
+    check_entry(j)
+    d,data=payload()
+    if j: verify_release(j)
+    if j and j['release']==str(d):
+        print('无差异，保持现状',d.name)
+        return
+    print('新增' if not j else '更新',target,'→',d,'共',len(data),'个文件')
+    if plan:
+        for name,(body,mode) in sorted(data.items()):
+            if not j or j['files'].get(name,{}).get('digest')!=sha(body):print(f'  {name} {oct(mode)} {sha(body)[:12]}')
+        return
+    store.mkdir(parents=True,exist_ok=True)
+    if not d.exists():
+        with tempfile.TemporaryDirectory(dir=store) as temp:
+            temp=Path(temp)
+            for name,(body,mode) in data.items():
+                (temp/name).parent.mkdir(parents=True,exist_ok=True)
+                (temp/name).write_bytes(body);(temp/name).chmod(mode)
+            os.sync()  # 全部落盘后才改名，断电不会留下残缺的版本目录
+            temp.rename(d)
+    require(not d.is_symlink(),'拒绝符号链接版本目录')
+    for name,(body,mode) in data.items():
+        require(snapshot(d/name)=={'digest':sha(body),'mode':mode,'uid':os.getuid(),'gid':os.getgid()},'已有版本被改动，停止部署 '+name)
+    new={'release':str(d),'source':str(root),'target':str(target),'files':{n:snapshot(d/n) for n in data}}
+    verify_release(new)
+    check_entry(j)
+    folder=backup()
+    new['previous']=str(folder)
+    try:
+        link_styles()
+        atomic(target,entry(d))
+        new['entry']=snapshot(target)
+        write_json(journal,new)
+    except BaseException:
+        restore(folder); raise
+    print('已应用，下次登录 Hyprland 会话时生效。私有备份',folder)
+
+def rollback(repair=False):
+    j=current()
+    if not j: print('无受管登录入口');return
+    if repair:
+        verify_release(j)
+        if (Path(j['release'])/'look').is_dir(): link_styles()
+        if snapshot(target)==j['entry']:print('入口完好');return
+        require(not target.is_symlink(),'拒绝覆盖符号链接')
+        before=backup()
+        atomic(target,entry(Path(j['release'])))
+        print('受管入口已恢复，原件保存在',before)
+        return
+    check_entry(j)
+    folder=Path(j['previous'])
+    require(folder.parent==state/'backups','备份路径不符')
+    if (folder/'installed.json').is_file():verify_release(json.loads((folder/'installed.json').read_text()))
+    before=backup()
+    try:restore(folder)
+    except BaseException:
+        restore(before);raise
+    print('已还原上次应用前的登录配置，保留版本与个人文件')
+
+def doctor():
+    j=current()
+    require(j,'尚未部署独立用户配置')
+    check_entry(j);verify_release(j);preflight()
+    print('版本完整，入口与配置校验通过',Path(j['release']).name)
+    if (Path(j['release'])/'look').is_dir():
+        kept=[f.parent.name for f in styles if not linked(f)]
+        print('应用样式','使用自定义文件，仅跟随深浅 '+' '.join(kept) if kept else '链接完好')
+    if (state/'settings.json').exists():
+        from system.preferences import valid
+        require(valid(json.loads((state/'settings.json').read_text())),'外观设置取值不合法，备份 settings.json 后重启外壳')
+    from system.backend import Backend
+    h=Backend().snapshot()
+    print('供电',h['ac'],'电量',h['battery'],'档位',h['profile'],'充电保护',h['thresholds'])
+    if h['error']: print(h['error'])
+    from workflow.office import PROGRAM
+    require((PROGRAM/'soffice').is_file() or shutil.which('libreoffice'),'缺少文档运行库，请运行 workflow/office-build')
+    for s in ('NetworkManager','power-profiles-daemon','bluetooth','upower','pipewire','wireplumber','xdg-desktop-portal'):
+        user=['--user'] if s in ('pipewire','wireplumber','xdg-desktop-portal') else []
+        print(s,sp.run(['systemctl',*user,'is-active',s],capture_output=True,text=True).stdout.strip() or '未检测')
+    if os.getenv('HYPRLAND_INSTANCE_SIGNATURE'):
+        plugins=sp.check_output(['hyprctl','plugin','list'],text=True)
+        for name,title in (('glass','玻璃插件'),('frame','窗口插件'),('gestures','手势插件')):
+            print(title,'已装载' if 'regulus-'+name in plugins else '未装载，已使用降级效果')
+        for s in ('quickshell','fcitx5','hypridle','hyprpolkitagent'):
+            print(s,'运行中' if sp.run(['pgrep','-u',str(os.getuid()),'-x',s],stdout=sp.DEVNULL).returncode==0 else '未运行，请检查会话启动项')
+        print('配置解析',sp.check_output(['hyprctl','configerrors'],text=True).strip() or '通过')
+    else: print('当前不在 Hyprland，图形服务将在下次选择该会话时启动')
+
+if __name__=='__main__':
+    parser=argparse.ArgumentParser()
+    parser.add_argument('action',choices=['check','plan','apply','rollback','repair','doctor','reset','preview','rebuild','restart','test'])
+    cmd=parser.parse_args().action
+    try:
+        if cmd in ('preview','rebuild','test'):
+            os.execl(root/'tools'/cmd,cmd)
+        if cmd=='restart':
+            d=Path(current()['release'])
+            os.execl(d/'session',str(d/'session'),'restart')
+        if cmd=='check':
+            preflight()
+            check_entry(current())
+            for binary in ('git','cmake','ninja','g++','pkg-config','wayland-scanner','curl','libime_pinyindict'):
+                require(shutil.which(binary), '缺少 '+binary)
+            require(Path('/usr/share/libime/sc.dict').is_file(),'缺少 libime-data 的拼音词库')
+            import importlib.util
+            for module, package in [('numpy','python3-numpy'), ('cairo','python3-cairo'), ('PIL','python3-pil')]:
+                require(importlib.util.find_spec(module), '缺少 '+package)
+            print('桌面版本、登录入口和基础构建工具检查通过')
+        elif cmd=='doctor':doctor()
+        elif cmd=='plan':apply(True)
+        else:
+            require(os.geteuid()!=0 and state.resolve()==state and target.parent.resolve()==target.parent,'请检查用户与路径')
+            state.mkdir(parents=True,exist_ok=True)
+            with (state/'manage.lock').open('a') as lock:
+                fcntl.flock(lock,fcntl.LOCK_EX)
+                if cmd=='apply':apply()
+                elif cmd=='reset':
+                    seen=set()
+                    while current():
+                        require(current()['previous'] not in seen,'备份链异常')
+                        seen.add(current()['previous'])
+                        rollback()
+                    print('已撤销全部受管 Hyprland 入口')
+                else:rollback(cmd=='repair')
+    except (OSError,ValueError,KeyError,TypeError,RuntimeError,sp.SubprocessError) as e:
+        print('检查未通过',str(e) if isinstance(e,RuntimeError) else type(e).__name__,file=sys.stderr)
+        sys.exit(1)

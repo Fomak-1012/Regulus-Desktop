@@ -1,0 +1,126 @@
+#!/bin/bash
+# 仅由本项目的 Hyprland 实例启动。没有系统级或 GNOME 自启动入口。
+set -eu
+umask 077
+root=$(cd "$(dirname "$0")"; pwd -P)
+export REGULUS_HOME=$root
+export PATH="$root/bin:$HOME/.local/bin:$PATH"
+export PYTHONDONTWRITEBYTECODE=1
+sig=${HYPRLAND_INSTANCE_SIGNATURE:?需要独立 Hyprland 会话}
+run="$XDG_RUNTIME_DIR/hypr/$sig"
+test -S "$run/.socket.sock"
+mode=${1:-restart}
+if [ "${REGULUS_TEST:-0}" = 1 ]; then
+  unset REGULUS_LIVE
+  # 锁屏只能在换掉系统认证的隔离环境里预览
+  case $mode in start|restart|shell) ;; lock) test "${REGULUS_LAB:-}" = inside && test -f /etc/pam.d/regulus-lab || exit 1 ;; *) exit 1 ;; esac
+else
+  test "$XDG_CURRENT_DESKTOP" = Hyprland
+  test "$XDG_RUNTIME_DIR" = "/run/user/$(id -u)"
+  export REGULUS_LIVE=1
+fi
+command -v claude >/dev/null && export REGULUS_CLAUDE=1
+qs=$root/bin/quickshell
+. "$root/look/env"
+LOOK_ENV=(XDG_DATA_DIRS REGULUS_DATA_DIRS FONTCONFIG_FILE PANGO_LANGUAGE XCURSOR_THEME XCURSOR_SIZE FCITX_CONFIG_HOME FCITX_CONFIG_DIRS)
+launch(){
+  # 只在插件确实装载后告诉外壳使用折射玻璃与合成器标题栏
+  local list; list=$(hyprctl plugin list 2>/dev/null || :)
+  unset REGULUS_GLASS REGULUS_FRAME
+  # 终端的候选窗位置由玻璃插件保证，没有插件时退回 Fcitx 模块
+  export GTK_IM_MODULE=fcitx QT_IM_MODULES='wayland;fcitx'
+  case $list in *regulus-glass*) export REGULUS_GLASS=1 GTK_IM_MODULE= ;; esac
+  hyprctl keyword env "GTK_IM_MODULE,$GTK_IM_MODULE" >/dev/null || :
+  case $list in *regulus-frame*) export REGULUS_FRAME=1 ;; esac
+  "$qs" -n -d -p "$root/shell"
+}
+case "$mode" in
+ start)
+  exec 9>"$run/regulus-start.lock"
+  flock -n 9 || exit 0
+  state=${XDG_STATE_HOME:-$HOME/.local/state}/regulus
+  mkdir -p "$state"
+  # 由快捷键直接启动的程序继承合成器进程的环境
+  hyprctl --batch "$(for name in "${LOOK_ENV[@]}"; do printf 'keyword env %s,%s;' "$name" "${!name}"; done)" >/dev/null || :
+  # 连续两次异常结束后，本次不装载合成器插件。玻璃改用普通模糊，其余功能照常
+  tries=0; read -r tries 2>/dev/null <"$state/tries" || :
+  case $tries in ''|*[!0-9]*) tries=0 ;; esac
+  unset REGULUS_SAFE
+  if [ "$tries" -lt 2 ]; then
+    trap 'rm -f "$state/tries"; exit 0' TERM   # 关机与重启不算异常
+    echo $((tries + 1)) >"$state/tries"
+    "$root/gestures/load" "$root/bin/regulus-glass.so" "$root/bin/regulus-frame.so" "$root/bin/regulus-gestures.so" 9>&- || :
+  else
+    rm -f "$state/tries"
+    export REGULUS_SAFE=1
+  fi
+  # 只导入门户和 Wayland 所需变量，绝不批量导入环境。外观变量由 look/apply 在确认没有其他图形会话后导入。
+  if [ "${REGULUS_LIVE:-0}" = 1 ]; then
+    dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP HYPRLAND_INSTANCE_SIGNATURE XMODIFIERS QT_IM_MODULE || :
+  elif [ "${REGULUS_LAB:-}" = inside ]; then
+    dbus-update-activation-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP HYPRLAND_INSTANCE_SIGNATURE || :
+  fi
+  launch 9>&- || notify-send 'Regulus' '外壳启动失败，可用 Super + Enter 打开终端'
+  # 输入法要在候选窗主题就绪后启动
+  "$root/look/apply" auto 9>&- || :
+  [ -z "${REGULUS_SAFE:-}" ] || notify-send -a Regulus '本次未装载玻璃与窗口插件' '此前连续两次异常结束。界面已改用普通模糊，注销后重新登录会再次尝试' || :
+  if [ "${REGULUS_LIVE:-0}" = 1 ]; then
+    if ! pgrep -u "$UID" -x fcitx5 >/dev/null; then fcitx5 -d 9>&-; fi
+    /usr/libexec/hyprpolkitagent 9>&- &
+    agent=$!
+    hypridle -c "$root/config/hypridle.conf" 9>&- &
+    idle=$!
+  fi
+  # 绑定到当前合成器的 IPC 生命周期，避免注销后留在 GNOME。稳定运行十分钟即视为启动正常。
+  python3 - "$run/.socket2.sock" "$state/tries" <<'PY' || :
+import os,sys,socket,time
+begun=time.monotonic()
+with socket.socket(socket.AF_UNIX) as s:
+    s.connect(sys.argv[1])
+    s.settimeout(60)
+    while True:
+        try:
+            if not s.recv(8192): break
+        except TimeoutError: pass
+        except OSError: break
+        if s.gettimeout() and time.monotonic()-begun>600:
+            if os.path.exists(sys.argv[2]): os.unlink(sys.argv[2])
+            s.settimeout(None)
+PY
+  for task in ${idle:-} ${agent:-}; do kill "$task" 2>/dev/null || :; done
+  # 正常注销清除计数。合成器留下崩溃记录时保留，由下一次登录判断
+  if [ -z "$(find "${XDG_CACHE_HOME:-$HOME/.cache}/hyprland" -name 'hyprlandCrashReport*' -newer "$run/regulus-start.lock" 2>/dev/null | head -1)" ]; then rm -f "$state/tries"; fi
+  "$root/look/keep" || :
+  "$root/look/apply" off || :
+  ;;
+ restart)
+  "$qs" -p "$root/shell" kill || :
+  sleep .35
+  launch ;;
+ shell) launch ;;
+ lock)
+  exec 8>"$run/regulus-lock"
+  # 给只读状态检查的瞬时共享锁留出时间，避免一次锁屏请求被误当作重复调用。
+  flock -w 0.25 8 || exit 0
+  # 外观素材由 look/apply 备好。缺失时使用附带内容，任何一步失败都不影响锁定
+  paper= base= tint= shade= face=
+  { read -r paper; read -r base; read -r tint; read -r shade; read -r face; } 2>/dev/null <"$XDG_RUNTIME_DIR/regulus/lock" || :
+  [ -r "$paper" ] || paper=$root/shell/art/night.jpg
+  name=$(getent passwd "$UID" | cut -d: -f5) || :
+  name=${name%%,*}; name=${name:-${USER:-}}; name=${name//&/&amp;}; name=${name//</&lt;}
+  export REGULUS_LOCK_PAPER=$paper REGULUS_LOCK_BASE="${base:-rgb(12, 44, 90)}" REGULUS_LOCK_TINT="${tint:-rgba(172, 205, 240, 0.93)}"
+  export REGULUS_LOCK_SHADE="${shade:-rgba(20, 52, 96, 0.75)}" REGULUS_LOCK_FACE=$face REGULUS_LOCK_NAME=${REGULUS_LOCK_NAME:-$name}
+  export FONTCONFIG_FILE=$root/look/fonts.conf PANGO_LANGUAGE=zh-cn:en
+  locker=$root/bin/hyprlock
+  [ -x "$locker" ] || locker=$root/.build/runtime/bin/hyprlock
+  conf=$root/config/hyprlock.conf
+  # 部署时占位符已替换，仅直接从源码目录预览时需要这一步
+  if grep -q '@ROOT@' "$conf"; then sed "s|@ROOT@|$root|g" "$conf" >"$run/regulus-lock.conf" && conf=$run/regulus-lock.conf; fi
+  exec "$locker" --immediate-render --grace 0 -c "$conf" ;;
+ wake)
+  hyprctl dispatch dpms on
+  "$root/bridge.py" refresh || :
+  # NetworkManager 自行恢复。仅更新显示，不发起 SSH 或其他连接。
+  ;;
+ *) exit 2 ;;
+esac

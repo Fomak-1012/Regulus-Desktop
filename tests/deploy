@@ -1,0 +1,77 @@
+#!/usr/bin/python3
+"""不继承真实 HOME 或 XDG 用户路径。"""
+from pathlib import Path
+import os,shutil,subprocess as sp,tempfile,hashlib
+root=Path(__file__).resolve().parents[1]
+with tempfile.TemporaryDirectory(prefix='deploy-') as temp:
+    home=Path(temp)
+    src=home/'src'
+    for path in ('regulus','session','bridge.py','config','workflow','shell','system','gestures','look','share','.build/runtime','.build/compositor/regulus-glass.so',
+                 '.build/compositor/regulus-frame.so','.build/compositor/regulus-gestures.so'):
+        original=root/path
+        copy=src/path
+        copy.parent.mkdir(parents=True,exist_ok=True)
+        if original.is_dir():shutil.copytree(original,copy,symlinks=True)
+        else:shutil.copy2(original,copy)
+    env=dict(PATH='/usr/bin:/bin',HOME=temp,LANG='C.UTF-8',XDG_RUNTIME_DIR=str(home/'run'),REGULUS_TEST='1')
+    (home/'run').mkdir(mode=0o700)
+    def call(cmd,expected=0):
+        p=sp.run([src/'regulus',cmd],env=env,capture_output=True,text=True,timeout=30)
+        assert p.returncode==expected,(cmd,p.stdout,p.stderr)
+        return p.stdout
+    def state():
+        return sorted((str(f),f.lstat().st_mtime_ns) for f in home.rglob('*') if not f.is_relative_to(src))
+    entry=home/'.config/hypr/hyprland.conf'
+    look={home/f'.config/gtk-{v}.0/gtk.css':home/f'run/regulus/gtk{v}.css' for v in (3,4)}
+    linked=lambda:[f.is_symlink() and f.readlink()==to for f,to in look.items()]
+    mine=next(iter(look))
+    prior=state()
+    call('check')
+    call('plan')
+    assert state()==prior
+    entry.parent.mkdir(parents=True)
+    entry.symlink_to('local')
+    call('check',1)
+    call('apply',1)
+    assert entry.is_symlink()
+    entry.unlink()
+    # 用户自己的样式文件原样保留，另一处正常建立链接
+    mine.parent.mkdir(parents=True)
+    mine.write_text('window { color: red }')
+    assert '保留已有的' in call('apply') and mine.read_text()=='window { color: red }' and linked()==[False,True]
+    call('rollback')
+    assert mine.is_file() and not mine.is_symlink() and not any(linked()) and not (home/'.config/gtk-4.0').exists()
+    mine.unlink()
+    call('apply')
+    assert all(linked())
+    a=entry.read_bytes()
+    prior=state()
+    assert '无差异' in call('apply') and prior==state()
+    entry.write_text('broken')
+    entry.chmod(0o640)
+    call('doctor',1);call('apply',1);call('rollback',1)
+    assert entry.read_text()=='broken'
+    mine.unlink()
+    call('repair')
+    assert entry.read_bytes()==a and all(linked())
+    assert any(p.read_text()=='broken' and p.stat().st_mode&0o777==0o640 for p in (home/'.local/state/regulus/backups').glob('*/hyprland.conf'))
+    cfg=src/'config/hyprland.conf'
+    ok=cfg.read_text()
+    cfg.write_text(ok+'\nmisc {\n    invalid_made_up_rule = bad\n}\n')
+    call('apply',1)
+    assert entry.read_bytes()==a
+    cfg.write_text(ok+'\n# 更新演练\n')
+    call('apply')
+    assert entry.read_bytes()!=a
+    call('rollback')
+    assert entry.read_bytes()==a and all(linked())
+    call('rollback')
+    assert not entry.exists() and not any(map(os.path.lexists,look))
+    call('apply')
+    cfg.write_text(ok+'\ninvalid_made_up_rule = bad\n')
+    call('apply',1)
+    cfg.write_text(ok+'\n# 再次升级\n')
+    call('apply')
+    call('reset')
+    assert not entry.exists() and not any(map(os.path.lexists,look))
+    print('部署通过 · 无写入预览、符号链接保护、保留用户样式、幂等、故障检测、保留手改及权限、修复、拒绝错误版本、升级与两次回退')

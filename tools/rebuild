@@ -1,0 +1,9 @@
+#!/bin/bash
+# 从锁定校验值的来源重建全部二进制，最后只显示部署计划，不改动登录入口。
+set -euo pipefail
+cd "$(dirname "$0")/.."
+tools/build
+compositor/build
+compositor/build meter  # 只用于性能测试，部署清单不包含它
+workflow/office-build
+./regulus plan

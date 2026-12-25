@@ -1,0 +1,473 @@
+#!/usr/bin/python3
+"""桌面外壳回归：栏的固定与呼出、概览与应用切换、焦点归还、供电状态、玻璃光学。各段在独立会话中并行。
+
+  tests/surface                全部分段
+  tests/surface bars focus     指定分段
+"""
+import json
+import os
+from pathlib import Path
+import socket
+import sys
+import time
+
+sys.dont_write_bytecode = True
+sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[1])]
+from common import BASE, changed, find, hypr, ipc, keys, main, put, query, run, shell, shot, start, state, until
+
+SEGMENTS = ('bars', 'dock', 'overview', 'focus', 'power', 'glass')
+PROBE = 'org.regulus.probe'
+
+
+def probe(file, name):
+    """记录收到的文字、指针位置与点击，写入临时文件。"""
+    import gi
+    gi.require_version('Gtk', '4.0')
+    from gi.repository import Gtk
+    seen = {'text': '', 'at': None, 'moves': 0, 'clicks': 0, 'alt': [0, 0]}
+
+    def note(**more):
+        seen.update(more)
+        Path(file + '.new').write_text(json.dumps(seen))
+        os.replace(file + '.new', file)
+
+    app = Gtk.Application(application_id=name)
+
+    def begin(_):
+        win = Gtk.ApplicationWindow(application=app, title='探针', default_width=700, default_height=460)
+        win.set_titlebar(Gtk.Box(visible=False))
+        view = Gtk.TextView(monospace=True, top_margin=40, left_margin=40)
+        view.get_buffer().connect('changed', lambda b: note(text=b.get_text(*b.get_bounds(), False)))
+        move = Gtk.EventControllerMotion()
+        move.connect('motion', lambda _, x, y: note(at=[round(x), round(y)], moves=seen['moves'] + 1))
+        press = Gtk.GestureClick(button=0, propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        press.connect('pressed', lambda *_: note(clicks=seen['clicks'] + 1))
+        alt = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        alt.connect('key-pressed', lambda _, sym, *__: sym in (0xffe9, 0xffea) and note(alt=[seen['alt'][0] + 1, seen['alt'][1]]) and False)
+        alt.connect('key-released', lambda _, sym, *__: sym in (0xffe9, 0xffea) and note(alt=[seen['alt'][0], seen['alt'][1] + 1]) and None)
+        view.add_controller(alt)
+        view.add_controller(move)
+        view.add_controller(press)
+        win.set_child(view)
+        # 键盘可以暂借给外壳，GTK 仍应按前台窗口绘制按钮和工具栏。
+        def appearance(*_):
+            note(backdrop=bool(win.get_state_flags() & Gtk.StateFlags.BACKDROP))
+
+        win.connect('state-flags-changed', appearance)
+        win.present()
+        view.grab_focus()
+        appearance()
+
+    app.connect('activate', begin)
+    app.run()
+
+
+class Probe:
+    def __init__(self, name=PROBE):
+        self.name, self.file = name, Path.home() / f'{name}.json'
+        start('python3', BASE / 'tests/surface', '--probe', self.file, name)
+        self.window = until(lambda: find(name), f'{name} 没有打开')
+        until(self.file.is_file, '探针没有就绪')
+        time.sleep(.35)
+
+    def __getattr__(self, key):
+        return json.loads(self.file.read_text())[key]
+
+    def cover(self):
+        """铺满整个屏幕，包括栏所在的区域。"""
+        a = 'address:' + find(self.name)['address']
+        hypr('--batch', f'dispatch resizewindowpixel exact 1440 900,{a};dispatch movewindowpixel exact 0 0,{a}')
+        until(lambda: find(self.name)['size'] == [1440, 900], '探针没有铺满')
+        time.sleep(.4)
+
+    def reached(self, x, y):
+        """指针移到该处后，应用是否真的收到。"""
+        before = self.moves
+        keys(f'm {x - 3} {y}', 'w 60', f'm {x} {y}', 'w 120')
+        return self.moves > before and abs(self.at[0] - x) < 3 and abs(self.at[1] - y) < 3
+
+
+def expect(limit=2.5, **values):
+    return until(lambda: (now := state()) and all(now[k] == v for k, v in values.items()) and now, lambda: f'期望 {values}，实际 {state()}', limit)
+
+
+def reserved():
+    return next(m for m in query('monitors') if m['name'] == 'RG')['reserved']
+
+
+def bridge(text):
+    run(BASE / 'bridge.py', text)
+
+
+def bars():
+    shell({'top': 'pin', 'dock': 'pin'})
+    app = Probe()
+    expect(top=1, dock=1)
+    assert reserved() == [0, 30, 0, 82], reserved()
+    app.cover()
+    hypr('dispatch', 'alterzorder', 'top')
+    # 快捷键各管一个，隐藏后点击与指针落到下面的应用
+    assert not app.reached(720, 862) and not app.reached(420, 12)
+    keys('k super+d')
+    expect(dock=0, top=1)
+    time.sleep(.45)
+    assert app.reached(720, 862) and not app.reached(420, 12), '程序坞隐藏后仍占用输入区域，或菜单栏受到影响'
+    keys('k super+b')
+    expect(dock=0, top=0)
+    time.sleep(.45)
+    assert app.reached(420, 12), '菜单栏隐藏后仍占用输入区域'
+    keys('k super+b', 'w 60', 'k super+d')
+    expect(top=1, dock=1)
+    # 临时呼出：不占位，停在边缘才出现，快速掠过不触发，离开后自动收回
+    put('dock', 'peek')
+    expect(dock=0, top=1)
+    until(lambda: reserved()[3] == 0, '临时显示仍占用空间')
+    size = find(PROBE)['size']
+    keys('m 720 700', 'g 720 899 40', 'g 720 700 40', 'w 250')
+    expect(.2, dock=0)
+    keys('m 720 899')
+    expect(dock=1)
+    assert reserved()[3] == 0 and find(PROBE)['size'] == size, '临时呼出挤压了应用'
+    keys('m 720 860', 'w 1500')
+    expect(.3, dock=1)
+    keys('m 720 400')
+    begun = time.monotonic()
+    expect(3, dock=0)
+    left = time.monotonic() - begun
+    # 只用快捷键：边缘不再响应
+    put('top', 'hide')
+    expect(top=0)
+    keys('m 500 0', 'w 500')
+    expect(.2, top=0)
+    keys('m 500 300', 'k super+b')
+    expect(top=1)
+    put('top', 'peek')
+    put('dock', 'pin')
+    expect(top=0, dock=1)
+    # 跟手进度：四分之一、半程、反向、取消
+    seen = []
+    for name in ('dock', 'top'):
+        first = state()[name]
+        way = -1 if first else 1
+        bridge(f'{name} 0 begin')
+        for step in (.25, .5, .7, .3):
+            bridge(f'{name} {way * step} move')
+            seen.append(until(lambda: abs(state()[name] - (first + way * step)) < .02 and state()[name], f'{name} 没有跟到 {step}', 1))
+        bridge(f'{name} {way * .3} end')
+        expect(1, **{name: first})
+        bridge(f'{name} 0 begin')
+        bridge(f'{name} {way * .8} move')
+        bridge(f'{name} {way * .8} cancel')
+        expect(1, **{name: first})
+    put('top', 'pin')
+    expect(top=1)
+    # 全屏：边缘不触发，快捷键仍可用
+    hypr('dispatch', 'fullscreen', '0')
+    expect(full=True, top=0, dock=0)
+    keys('m 700 0', 'w 350', 'm 700 899', 'w 350')
+    expect(.2, top=0, dock=0)
+    keys('m 700 400', 'k super+d')
+    expect(dock=1)
+    hypr('dispatch', 'fullscreen', '0')
+    expect(full=False, top=1, dock=1)
+    put('dock', 'peek')
+    expect(dock=0)
+    return f'独立固定、临时呼出与隐藏，隐藏后释放输入区域，掠过不触发，离开 {left:.1f} 秒后收回，四分之一与半程反向取消，全屏防误触'
+
+
+def overview():
+    shell({'dock': 'pin'})
+    names = [f'{PROBE}.{n}' for n in ('one', 'two', 'three')]
+    apps = {}
+    for n in names:
+        apps[n] = Probe(n)
+    front = lambda: query('activewindow').get('class')
+    until(lambda: front() == names[2], '最后打开的窗口没有焦点')
+    layout = sorted((c['class'], c['at'], c['size']) for c in query('clients'))
+    # 跟手进入、反向、取消
+    bridge('overview 0 begin')
+    for step in (.25, .5, .2, .6):
+        bridge(f'overview {step} move')
+        until(lambda: abs(state()['overview'] - step) < .02, f'概览没有跟到 {step}', 1)
+    bridge('overview .6 cancel')
+    expect(overview=0, modal='')
+    bridge('overview 0 begin')
+    bridge('overview .3 move')
+    time.sleep(.2)  # 小幅上滑后停住，仍可取消
+    bridge('overview .3 end')
+    expect(overview=0, modal='')
+    # 一次调度内完成短滑，移动事件可能被合并，只剩起止两包。
+    addr = Path(os.environ['XDG_RUNTIME_DIR']) / f"rg-{os.environ['HYPRLAND_INSTANCE_SIGNATURE'][-32:]}.sock"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+        sock.connect(str(addr))
+        for step in (.1, .22):
+            sock.send(b'overview 0 begin')
+            sock.send(f'overview {step} end'.encode())
+            if step == .1:
+                time.sleep(.25)
+                expect(overview=0, modal='')
+        expect(overview=1, modal='overview')
+        sock.send(b'overview 0 begin')
+        sock.send(b'overview -1 end')
+        expect(overview=0, modal='')
+    bridge('overview 0 begin')
+    bridge('overview .65 move')
+    until(lambda: abs(state()['overview'] - .65) < .02, '概览上滑未送达')
+    bridge('overview .36 end')
+    expect(overview=0, modal='')
+    until(lambda: front() == names[2], '取消概览后焦点没有归还')
+    # 连续快速开合，最后回到可用状态
+    for _ in range(4):
+        keys('k super+tab', 'w 45', 'k super+tab', 'w 45')
+    expect(overview=0, modal='')
+    time.sleep(.5)
+    assert front() == names[2]
+    keys('t x')
+    until(lambda: apps[names[2]].text == 'x', '快速开合后键盘没有回到应用', 1.5)
+    # 键盘选择与 Esc
+    keys('k super+tab', 'w 700', 'k esc', 'w 450')
+    expect(overview=0)
+    keys('t y')
+    until(lambda: apps[names[2]].text == 'xy', 'Esc 后键盘没有回到应用', 1.5)
+    keys('k super+tab', 'w 700', 'k left', 'w 120', 'k enter', 'w 600')
+    picked = until(lambda: state()['overview'] == 0 and front() != names[2] and front(), '方向键没有选中其他窗口')
+    # 应用切换器：轻按回到上一个，按住继续选择，Esc 取消
+    for wait in (0, 15, 40, 80, 130, 220):
+        other = names[2] if front() == picked else picked
+        keys('K alt', 'w 15', 'k tab', f'w {wait}', 'R alt', 'w 300')
+        until(lambda: front() == other, lambda: f'按住 {wait} 毫秒没有回到上一个应用，当前 {front()}')
+    keys('K alt', 'k tab', 'w 200', 'k tab', 'w 200', 'R alt', 'w 350')
+    third = until(lambda: front() not in (picked, names[2]) and front(), lambda: f'按住切换没有到第三个应用，当前 {front()}')
+    keys('K alt', 'k tab', 'w 200', 'k esc', 'w 150', 'R alt', 'w 300')
+    expect(modal='')
+    assert front() == third, '取消切换后焦点变化'
+    # GTK 将输入事件异步写入探针。只发送一次，同时核对其他窗口没有收到输入。
+    previous = {name: app.text for name, app in apps.items()}
+    keys('t z')
+    until(lambda: apps[third].text == previous[third] + 'z',
+          lambda: f'取消切换后输入没有送到 {third}，当前 {front()}，探针 {[(n, a.text) for n, a in apps.items()]}', 1.5)
+    assert all(app.text == previous[n] for n, app in apps.items() if n != third), '文字同时送到了其他窗口'
+    # 单独按 Alt 仍送达应用，按下与松开成对，不留下卡住的修饰键
+    keys('k alt', 'w 150')
+    down, up = apps[third].alt
+    assert down == up and down >= 1, f'应用收到 Alt 按下 {down} 次、松开 {up} 次'
+    # 往返另一桌面，布局与焦点保持
+    keys('k super+2', 'w 400', 'k super+1', 'w 450')
+    assert front() == third and sorted((c['class'], c['at'], c['size']) for c in query('clients')) == layout, f'往返后布局或焦点变化，当前 {front()}，应为 {third}'
+    return '概览四分之一、半程、反向、取消与连续快速开合，方向键选窗，Esc 归还焦点，应用切换器轻按、按住与取消，桌面往返后布局不变'
+
+
+def focus():
+    shell({'dock': 'pin'})
+    app = Probe()
+    typed = ''
+
+    def step(letter, *before, note=''):
+        nonlocal typed
+        keys(*before, 'w 260', f't {letter}', 'w 120')
+        typed += letter
+        until(lambda: app.text == typed, lambda: f'{note}后输入没有回到应用：{app.text!r}，应为 {typed!r}', 1.5)
+
+    step('a', note='开始')
+    def overlay(key, name):
+        keys('k ' + key, 'w 600')
+        assert not app.backdrop, f'{name}打开时前台窗口变灰'
+
+    overlay('super+c', '控制中心')
+    step('b', 'k esc', note='控制中心')
+    step('c', 'k super+n', 'w 600', 'k esc', note='通知中心')
+    overlay('super+space', '聚焦搜索')
+    step('d', 't zhong', 'w 200', 'k esc', 'w 150', 'k esc', note='聚焦搜索')
+    overlay('ctrl+f2', '菜单栏')
+    step('e', 'k right', 'w 150', 'k down', 'w 150', 'k down', 'w 150', 'k esc', 'w 150', 'k esc', note='菜单栏键盘操作')
+    # 右下角的右键菜单避开屏幕边缘与程序坞，Esc 归还焦点
+    hypr('dispatch', 'workspace', '3')
+    time.sleep(1)
+    assert app.backdrop, '离开工作区后应用仍显示为前台'
+    keys('m 1428 790', 'w 200')
+    before = shot()
+    keys('c right', 'w 500')
+    area = changed(before, shot('corner'), [900, 300, 1440, 900])
+    # 以点击点为锚，允许快捷键文字改变菜单宽度，仍须向左上展开且贴近点击点。
+    assert area and 1424 <= area[2] <= 1432 and 786 <= area[3] <= 796, area
+    assert 160 <= area[2] - area[0] <= 290 and 590 < area[1] < 680, area
+    keys('k esc', 'w 300')
+    assert not changed(before, shot(), [900, 300, 1440, 900]), '菜单没有收起'
+    hypr('dispatch', 'workspace', '1')
+    step('f', 'w 300', note='桌面右键菜单')
+    # 音量提示与通知不抢焦点
+    keys('k volup', 'w 60', 'k volup', 't g', 'w 150', 'k mute', 't h', 'w 200')
+    typed += 'gh'
+    until(lambda: app.text == typed, lambda: f'音量提示抢走了输入：{app.text!r}', 1.5)
+    run('notify-send', '-a', '合成测试', '实验完成', '输出已写入合成测试集')
+    time.sleep(.5)
+    step('i', note='通知横幅')
+    assert state()['banners'] == 1 and state()['history'] == 1, state()
+    bridge('locked')
+    until(lambda: ipc('probe', 'Notes.hidden') == 'true', '锁定标记未隐藏通知')
+    bridge('unlocked')
+    until(lambda: ipc('probe', 'Notes.hidden') == 'false', '解除锁定后通知未恢复')
+    # 快捷键连按时首字母不丢
+    keys('k super+space', 'w 90', 't keyan', 'w 400')
+    text = ipc('probe', 'Desk.query ?? ""')
+    keys('k esc', 'w 120', 'k esc')
+    step('j', note='快速搜索')
+    # 控制中心打开时不重复弹出音量提示
+    keys('k super+c', 'w 700')
+    before = shot()
+    keys('k volup', 'w 350')
+    middle = changed(before, shot(), [500, 700, 940, 812])
+    keys('k esc')
+    assert middle is None, f'控制中心已展开时仍弹出提示：{middle}'
+    return f'控制中心、通知中心、聚焦搜索、菜单栏键盘操作、右键菜单、音量提示、通知后共 {len(typed)} 次输入全部回到应用，右下角菜单避让与通知恢复{text and ""}'
+
+
+def power():
+    from system.backend import Backend
+    # 两次启动都使用隔离设备，真机电量与档位另由 doctor 只读核对。
+    assert os.environ['REGULUS_TEST'] == '1'
+    model = Backend()
+    model.tick()
+    initial = model.snapshot()
+    proc = shell()
+    expect(6, profile=initial['profile'], battery=initial['battery'])
+    put('simulate', {'ac': False, 'battery': 18})
+    expect(profile='power-saver', battery=18)
+    proc.terminate()
+    proc.wait(5)
+    time.sleep(.3)
+    shell(plugins=())
+    expect(6, profile='performance')
+    put('simulate', {'ac': False, 'connected': False, 'battery': 68})
+    expect(profile='balanced', net=False, battery=68)
+    put('profile', 'power-saver')
+    put('simulate', {'ac': True, 'connected': True})
+    expect(profile='power-saver', net=True)
+    put('profile', 'auto')
+    expect(profile='performance')
+    put('theme', 'dark')
+    expect(dark=True)
+    put('theme', 'light')
+    expect(dark=False)
+    put('opaque', True)
+    put('still', True)
+    expect(opaque=True, still=True)
+    put('opaque', False)
+    put('still', False)
+    put('theme', 'auto')
+    expect(opaque=False, still=False, theme='auto')
+    return '合成低电量节能、重启外壳、插拔电、断网、手动覆盖与恢复自动，外观、降低透明度与减少动态切换'
+
+
+def dock():
+    """逐像素移动虚拟指针，检查贴图最终位置，包含子项的居中和缩放。"""
+    shell({'dock': 'pin', 'theme': 'light', 'zoom': True})
+
+    def read(expr):
+        return json.loads(ipc('probe', '''(() => {
+            let d
+            Menus.origins.forEach((v, w) => { if (w.pitch > 0) d = w })
+            const icons = Array.from(d.contentItem.children).filter(o => o.kind === "app")
+            const item = icons.find(o => o.entry.id === "regulus:writer")
+            return JSON.stringify(''' + expr + ')})()'))
+
+    # 获取实际呈现的图片，避免只测父项的理论布局而漏掉子项取整。
+    sample = '''(() => {
+        const image = o => o.visible && o.sourceSize ? o : Array.from(o.children).map(image).find(Boolean)
+        const art = image(item), p = art.mapToItem(null, art.width / 2, art.height / 2)
+        return [d.point, d.aim, d.engage, p.x, p.y, art.sourceSize.width, String(art.source), item.scaleNow]
+    })()'''
+    center = round(read('d.base.x[item.index] + d.pitch / 2'))
+    # 先停在另一个图标上，再从上方进入。在形变的第一个有效帧检查起点。
+    keys(f'm {center - 120} 850', 'w 400', 'm 720 700', 'w 650')
+    until(lambda: read('d.engage === 0'), '离开后没有缩回')
+    read('''(() => {
+        const origin = Menus.origins.get(d)
+        function first() {
+            if (!d.engage) return
+            origin.first = d.aim
+            d.engageChanged.disconnect(first)
+        }
+        d.engageChanged.connect(first)
+        return true
+    })()''')
+    keys(f'm {center} 850', 'w 400')
+    start = until(lambda: read('Menus.origins.get(d).first ?? null'), '未记录放大起点')
+    assert abs(start - center) < 1, (start, center)
+    until(lambda: read('item.scaleNow > 1.199 && d.engage === 1'), '最大放大比例有误')
+    rows = []
+    def settled():
+        row = read(sample)
+        return row if abs(row[0] - x) < .1 and row[1] == row[0] and row[2] == 1 else None
+
+    # 让虚拟指针落在像素内部，同时检查外壳收到的实际坐标。
+    for offset in range(30, 72):
+        x = center + offset + .25
+        keys(f'm {x} 850', 'w 75')
+        rows.append(until(settled, lambda: f'指针移动到 {x} 后放大未停稳，实际 {read(sample)}', 2))
+    dx, dy = (max(abs(b[i] - a[i]) for a, b in zip(rows, rows[1:])) for i in (3, 4))
+    assert dx < .35 and dy < .15, f'单步横移 {dx:.3f}、纵移 {dy:.3f}，图标跳动'
+    assert len({tuple(r[5:7]) for r in rows}) == 1, '微移时切换图源或重新加载尺寸'
+    assert rows[0][7] > rows[-1][7], '放大没有随距离衰减'
+    put('zoom', False)
+    until(lambda: read('d.engage === 0 && item.scaleNow === 1'), '关闭放大后未恢复')
+    keys(f'm {center} 850', 'w 200', 'c right', 'w 250')
+    expect(menu=True, owner='dock')
+    keys('k esc', 'w 250')
+    expect(menu=False)
+    return f'从当前落点放大，逐像素横移时图标中心单步最多横移 {dx:.3f}、纵移 {dy:.3f}，图源和尺寸固定，关闭放大与右键菜单正常'
+
+
+def glass():
+    from PIL import Image, ImageDraw
+    shell({'dock': 'pin', 'theme': 'light'})
+    keys('m 300 500')
+
+    def paper(name, draw):
+        image = Image.new('RGB', (2160, 1350), (150, 176, 200))
+        draw(ImageDraw.Draw(image))
+        file = Path.home() / f'{name}.png'
+        image.save(file)
+        put('wallpaper', file.as_uri())
+        time.sleep(1.1)
+        return shot(f'glass-{name}')
+
+    def share(image, x, y):
+        """该点看到分界线下方颜色的比例。以纯深、纯浅两张画面为参照，排除底托自身的明暗。"""
+        at, lo, hi = (sum(i.getpixel((x, y))) for i in (image, dark, light))
+        return (at - lo) / (hi - lo) if hi != lo else 0
+
+    head = round((900 - 8 - 74) * 1.5)
+    dark, light = (paper(n, lambda d: d.rectangle([0, 0, 2160, 1350], fill=c)) for n, c in (('dark', (96, 122, 150)), ('light', (150, 176, 200))))
+    x = next(v for v in range(740, 860) if all(abs(sum(light.getpixel((v, w))) - sum(light.getpixel((v + 2, w)))) < 6 and sum(light.getpixel((v, w))) - sum(dark.getpixel((v, w))) > 60 for w in range(head + 24, head + 90)))
+    # 分界线落在底托中央：中央通透，位置不变，同时得到玻璃的模糊曲线
+    mid = head + 56
+    image = paper('middle', lambda d: d.rectangle([0, 0, 2160, mid], fill=(96, 122, 150)))
+    curve = [share(image, x, mid + o) for o in range(-34, 35)]
+    flat = next(o for o, v in zip(range(-34, 35), curve) if v >= .5)
+    # 分界线靠近上缘：由边缘处的颜色反推它实际取自哪里
+    image = paper('edge', lambda d: d.rectangle([0, 0, 2160, head + 9], fill=(96, 122, 150)))
+    seen = share(image, x, head + 3)
+    bent = 9 + min(range(-34, 35), key=lambda o: abs(curve[o + 34] - seen)) - 3
+    assert abs(flat) <= 2 and 4 <= bent <= 20, (flat, bent)
+    # 背景移动半个周期，玻璃上的文字笔画不动
+    keys('k super+space', 'w 500', 't zhongduan', 'w 700')
+    masks = []
+    for phase in (0, 12):
+        image = paper(f'stripe{phase}', lambda d: [d.rectangle([k + phase, 0, k + phase + 11, 1350], fill=(166, 192, 214)) for k in range(-24, 2160, 24)])
+        crop = image.crop((660, 300, 800, 390)).convert('L')     # 不含闪烁的光标
+        masks.append({(i % crop.width, i // crop.width) for i, v in enumerate(crop.tobytes()) if v < 90})
+    # 抗锯齿边缘会随底色略有深浅，因此核对重心与一像素以外的差异
+    core = masks[0] & masks[1]
+    kept = len(core) / len(masks[0] | masks[1])
+    near = {(x + a, y + b) for x, y in core for a in (-1, 0, 1) for b in (-1, 0, 1)}
+    stray = len((masks[0] | masks[1]) - near)
+    drift = max(abs(sum(q[k] for q in masks[0]) / len(masks[0]) - sum(q[k] for q in masks[1]) / len(masks[1])) for k in (0, 1))
+    assert len(core) > 200 and kept > .9 and not stray and drift < .6, (len(core), kept, stray, drift)
+    return f'底托边缘向内取样 {bent} 物理像素，中央位移 {flat}，背景移动时文字笔画重合 {kept:.0%}，重心偏移 {drift:.2f} 像素，没有一像素以外的差异'
+
+
+if __name__ == '__main__':
+    if sys.argv[1:2] == ['--probe']:
+        sys.exit(probe(sys.argv[2], sys.argv[3]))
+    sys.exit(main(__file__, SEGMENTS, globals()))

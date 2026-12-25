@@ -1,0 +1,17 @@
+#!/bin/bash
+# 重新生成随项目保存的图形素材。平时不需要运行，修改对应生成脚本后使用。
+# 用法 tools/assets [shaders symbols candidates icons wallpaper]
+set -eu
+cd "$(dirname "$0")/.."
+one(){
+  case $1 in
+    shaders) tools/shaders ;;
+    symbols) look/symbols/build ;;
+    candidates) look/fcitx/build ;;
+    icons) tools/icons ;;
+    wallpaper) tools/wallpaper shell/art ;;
+    *) echo "没有这一项：$1" >&2; return 2 ;;
+  esac
+}
+[ $# -gt 0 ] || set -- shaders symbols candidates icons wallpaper
+for name in "$@"; do one "$name" && echo "$name 已生成"; done

@@ -1,0 +1,70 @@
+#!/usr/bin/python3
+"""绘制原创壁纸「深空」。清晨与夜空两版构图相同，只有渐变和一处微光。
+
+全部像素由下列公式计算，不含照片、第三方素材或任何系统截图。
+"""
+import sys
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+F = np.float32
+
+
+def linear(s):
+    c = np.array([int(s[i:i + 2], 16) for i in (1, 3, 5)], F) / 255
+    return np.where(c <= .04045, c / 12.92, ((c + .055) / 1.055) ** 2.4).astype(F)
+
+
+def display(c):
+    c = np.clip(c, 0, 1)
+    return np.where(c <= .0031308, c * 12.92, 1.055 * c ** (1 / 2.4) - .055)
+
+
+def ramp(stops, t):
+    t = np.clip(t, 0, 1)
+    cols = np.array([linear(s[1]) for s in stops])
+    return np.stack([np.interp(t, [s[0] for s in stops], cols[:, k]) for k in range(3)], -1).astype(F)
+
+
+# sky 自上而下；glow 为一处微光：颜色、圆心、横纵半径、强度；haze 为贴近下缘的一层薄光。x、y 以画面高度为 1
+DAY = dict(sky=[(0, '#b4cbea'), (.38, '#cfdff3'), (.74, '#e6eef9'), (1, '#f3f7fc')],
+           glow=('#ffffff', 1.14, .60, .74, .46, .62), haze=('#c3d5f2', .30))
+NIGHT = dict(sky=[(0, '#050913'), (.38, '#091226'), (.74, '#0f1d3c'), (1, '#16294f')],
+             glow=('#4a74c4', 1.14, .64, .62, .36, .26), haze=('#2b4a88', .20))
+
+
+def paint(theme, w, h):
+    y, x = np.mgrid[0:h, 0:w].astype(F)
+    x, y = (x + .5) / h, (y + .5) / h
+    img = ramp(theme['sky'], y + (x - .8) * .07)
+    color, sx, sy, rx, ry, power = theme['glow']
+    # 沿右上方向略微拉长的微光，边缘没有可见的界线
+    dx, dy = x - sx, y - sy
+    u, v = dx * .94 - dy * .34, dx * .34 + dy * .94
+    img += (linear(color) - img) * (power * np.exp(-((u / rx) ** 2 + (v / ry) ** 2) ** .82))[..., None]
+    color, power = theme['haze']
+    img += (linear(color) - img) * (power * np.exp(-((1 - y) / .16) ** 2) * (.55 + .45 * np.cos((x - .5) * 1.7)))[..., None]
+    out = display(img)
+    # 细微噪点避免 8 位色阶出现条带
+    rng = np.random.default_rng(20261225)
+    out += (rng.random(out.shape[:2], F)[..., None] - .5) * 2.2 / 255
+    return Image.fromarray((np.clip(out, 0, 1) * 255 + .5).astype(np.uint8))
+
+
+def render(file, theme, w, h):
+    paint(theme, w, h).save(file, quality=95, subsampling=0)
+
+
+def main(folder, w=3840, h=2400):
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    with ProcessPoolExecutor(2) as pool:
+        for job in [pool.submit(render, folder / f'{n}.jpg', t, w, h) for n, t in (('day', DAY), ('night', NIGHT))]:
+            job.result()
+
+
+if __name__ == '__main__':
+    main(sys.argv[1], *map(int, sys.argv[2:4]))

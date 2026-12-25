@@ -1,0 +1,32 @@
+#!/usr/bin/python3
+"""只读设备属性和内核能力位，不打开输入事件设备。"""
+from pathlib import Path
+import struct
+import subprocess
+
+
+def bit(path, n):
+    fields = path.read_text().split()[::-1]
+    index, offset = divmod(n, 8 * struct.calcsize("L"))
+    return int(index < len(fields) and bool(int(fields[index], 16) & (1 << offset)))
+
+
+found = False
+for event in Path("/sys/class/input").glob("event*"):
+    try:
+        props = subprocess.check_output(
+            ["udevadm", "info", "--query=property", "--property=ID_INPUT_TOUCHPAD", "-p", event],
+            text=True, timeout=2, stderr=subprocess.DEVNULL)
+        if "ID_INPUT_TOUCHPAD=1" not in props.splitlines():
+            continue
+        directory = event / "device/capabilities"
+        key = directory / "key"
+        print(f"触控板声明  三指 {bit(key, 0x14e)}  四指 {bit(key, 0x14f)}  "
+              f"五指 {bit(key, 0x148)}  多点槽 {bit(directory / 'abs', 0x2f)}")
+        found = True
+    except (OSError, ValueError, subprocess.SubprocessError):
+        continue
+if not found:
+    print("未检测到可读的触控板能力位，保留手势映射和键盘、边缘入口。")
+else:
+    print("能力位仅表示驱动声明。手势方向、稳定性和掌压误触仍需要实机验证。")

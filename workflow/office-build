@@ -1,0 +1,102 @@
+#!/usr/bin/python3
+"""只下载并解包 Ubuntu 二进制文件，不注册包或执行维护脚本。"""
+import concurrent.futures
+import hashlib
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+from office import BASE, ROOT, LOCK, PROGRAM
+
+
+def managed(path):
+    marker=path/'.regulus-lock'
+    return (not path.is_symlink() and marker.is_file() and not marker.is_symlink()
+            and marker.read_bytes()==LOCK.read_bytes())
+
+
+def verify():
+    required = (PROGRAM/'soffice', PROGRAM/'soffice.bin', PROGRAM/'fundamentalrc',
+                PROGRAM.parent/'share/registry/main.xcd',
+                PROGRAM.parent/'share/liblangtag/language-subtag-registry.xml')
+    if not managed(ROOT) or not all(p.is_file() for p in required):
+        raise SystemExit('组件缺失或版本记录不符，请检查私有办公目录')
+    print('已解包，基础文件及版本标记通过',ROOT.name)
+
+
+def archive(restore=False):
+    # 只改名，不丢弃后续修改。已禁用时亦不覆盖原存档。
+    a,b=ROOT,ROOT.with_name(ROOT.name+'.disabled')
+    if restore:
+        a,b=b,a
+    if not managed(a) or os.path.lexists(b):
+        raise SystemExit('源目录不匹配或目标已存在，未改动')
+    a.rename(b)
+    print('已改名为',b.name)
+
+def relocate(out):
+    # Debian 通过包维护脚本安装的默认注册表。此处仅在本次解包目录重建。
+    share = out/'usr/lib/libreoffice/share'
+    (share/'liblangtag').symlink_to('../../../share/liblangtag')
+    (out/'etc/libreoffice/registry/main.xcd').write_bytes((share/'.registry/main.xcd').read_bytes())
+    for link in out.rglob('*'):
+        if link.is_symlink() and link.readlink().is_absolute():
+            dest = out/link.readlink().relative_to('/')
+            if dest.is_relative_to(out/'var'):
+                dest.mkdir(parents=True,exist_ok=True)
+            if not dest.exists():
+                raise RuntimeError(f"缺少链接目标 {dest}")
+            link.unlink()
+            link.symlink_to(os.path.relpath(dest,link.parent))
+    ini = out/'usr/lib/libreoffice/program/fundamentalrc'
+    ini.write_text(ini.read_text().replace('file:///usr/lib/libreoffice','${ORIGIN}/..'))
+    uno = out/'usr/lib/python3/dist-packages/uno.py'
+    lines = uno.read_text().splitlines(keepends=True)
+    assert '/usr/lib/libreoffice/program' in lines[1] and 'URE_BOOTSTRAP' in lines[2]
+    uno.write_text(''.join(lines[:1] + lines[3:]))
+
+def fetch(item):
+    name, version, digest, relative = item.split()
+    cache = Path.home()/'.cache/regulus-office'
+    cache.mkdir(mode=0o700, exist_ok=True)
+    target = cache/(digest+'.deb')
+    def matches(path):
+        with path.open('rb') as stream:
+            return hashlib.file_digest(stream, 'sha256').hexdigest() == digest
+    if target.is_file() and matches(target):
+        return target
+    with tempfile.NamedTemporaryFile(dir=cache) as stage:
+        for server in ['https://mirror.sjtu.edu.cn/ubuntu/', 'https://archive.ubuntu.com/ubuntu/']:
+            cmd = ['curl','--proto','=https','--proto-redir','=https','--retry','1','-fLsS',
+                   '--connect-timeout','8','--max-time','180','-o',stage.name,server+relative]
+            if subprocess.run(cmd).returncode==0 and matches(Path(stage.name)):
+                os.link(stage.name, target)
+                print('✓', name, version, flush=True)
+                return target
+    raise RuntimeError(name + ' 下载失败或 SHA-256 不符，请检查 Ubuntu 源或版本')
+
+def build():
+    os.umask(0o077)
+    BASE.mkdir(parents=True,exist_ok=True)
+    if os.path.lexists(ROOT):
+        return verify()
+    with concurrent.futures.ThreadPoolExecutor(3) as pool:
+        packages = list(pool.map(fetch, LOCK.read_text().splitlines()))
+    with tempfile.TemporaryDirectory(dir=BASE) as tmp:
+        out = Path(tmp)/'stage'
+        out.mkdir()
+        for package in packages:
+            subprocess.run(['dpkg-deb','-x',package,out],check=True)
+        relocate(out)
+        (out/'.regulus-lock').write_bytes(LOCK.read_bytes())
+        out.rename(ROOT)
+    verify()
+
+if __name__=='__main__':
+    actions={'build':build, 'verify':verify, 'disable':archive, 'enable':lambda:archive(True)}
+    key=sys.argv[1] if len(sys.argv)>1 else 'build'
+    if key not in actions or len(sys.argv)>2:
+        raise SystemExit('用法 office-build [build|verify|disable|enable]')
+    actions[key]()

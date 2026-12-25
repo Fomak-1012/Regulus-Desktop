@@ -1,0 +1,2097 @@
+#!/usr/bin/python3
+"""生成 Regulus 图标主题。全部图形由下列几何与公式绘制，不含照片或第三方图标。
+
+用法  tools/icons [输出目录] [仅生成的名称 …]
+
+每个图标都在 1024 设计坐标里描述一次。各档尺寸单独渲染，底板边缘对齐物理像素，
+16 与 24 两档减少层次并加粗笔画。输出为普通文件，不使用符号链接。
+"""
+import io
+import json
+import math
+import sys
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+
+import cairo
+import numpy as np
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
+
+ROOT = Path(__file__).resolve().parents[1]
+F = np.float32
+# 物理尺寸 → 底板像素宽、超采样倍数
+SIZES = {16: (14, 12), 24: (20, 10), 32: (26, 8), 48: (38, 6), 64: (52, 5), 96: (78, 4), 128: (104, 3),
+         256: (206, 2), 512: (412, 1)}
+CONTEXT = {'apps': 'Applications', 'places': 'Places', 'mimetypes': 'MimeTypes', 'devices': 'Devices'}
+ICONS = []
+# 应用底板的圆角。延伸 0.308 边长、指数 2.52，等价于外壳 Plate 的 radius 与 smoothing。
+TILE = {'radius': .2456, 'smoothing': .48}
+
+
+def icon(context, *names, large=False):
+    def add(draw):
+        ICONS.append((context, names, draw, large))
+        return draw
+    return add
+
+
+# ── 色彩 ────────────────────────────────────────────────────────────────
+def rgba(s):
+    if isinstance(s, tuple):
+        return s
+    v = [int(s[i:i + 2], 16) / 255 for i in range(1, len(s), 2)]
+    return tuple(v) if len(v) == 4 else (*v, 1.0)
+
+
+def oklab(c):
+    c = np.asarray(c[:3], np.float64)
+    c = np.where(c <= .04045, c / 12.92, ((c + .055) / 1.055) ** 2.4)
+    m = np.cbrt(np.array([[.4122214708, .5363325363, .0514459929], [.2119034982, .6806995451, .1073969566],
+                          [.0883024619, .2817188376, .6299787005]]) @ c)
+    return np.array([[.2104542553, .7936177850, -.0040720468], [1.9779984951, -2.4285922050, .4505937099],
+                     [.0259040371, .7827717662, -.8086757660]]) @ m
+
+
+def unlab(v):
+    m = (v @ np.array([[1, .3963377774, .2158037573], [1, -.1055613458, -.0638541728],
+                       [1, -.0894841775, -1.2914855480]]).T) ** 3
+    c = m @ np.array([[4.0767416621, -3.3077115913, .2309699292], [-1.2684380046, 2.6097574011, -.3413193965],
+                      [-.0041960863, -.7034186147, 1.7076147010]]).T
+    c = np.clip(c, 0, 1)
+    return np.where(c <= .0031308, c * 12.92, 1.055 * c ** (1 / 2.4) - .055)
+
+
+def table(stops):
+    """色标在感知均匀的空间里插值，避免中段发灰。"""
+    stops = [(p, rgba(c)) for p, c in stops]
+    t = np.linspace(0, 1, 512)
+    lab = np.array([oklab(c) for _, c in stops])
+    keys = [p for p, _ in stops]
+    rgb = unlab(np.stack([np.interp(t, keys, lab[:, k]) for k in range(3)], -1))
+    return np.concatenate([rgb, np.interp(t, keys, [c[3] for _, c in stops])[:, None]], 1).astype(F)
+
+
+def linear(x0, y0, x1, y1, *stops):
+    """沿线段渐变。色标可写颜色，或（位置, 颜色）。"""
+    n = max(1, len(stops) - 1)
+    lut = table([s if isinstance(s, tuple) and len(s) == 2 else (i / n, s) for i, s in enumerate(stops)])
+    dx, dy = x1 - x0, y1 - y0
+    length = dx * dx + dy * dy
+
+    def shade(X, Y):
+        t = ((X - x0) * dx + (Y - y0) * dy) / length
+        return lut[(np.clip(t, 0, 1) * 511).astype(np.int32)]
+    return shade
+
+
+def down(y0, y1, *stops):
+    return linear(0, y0, 0, y1, *stops)
+
+
+def radial(cx, cy, r, *stops):
+    n = max(1, len(stops) - 1)
+    lut = table([s if isinstance(s, tuple) and len(s) == 2 else (i / n, s) for i, s in enumerate(stops)])
+
+    def shade(X, Y):
+        return lut[(np.clip(np.hypot(X - cx, Y - cy) / r, 0, 1) * 511).astype(np.int32)]
+    return shade
+
+
+# ── 路径 ────────────────────────────────────────────────────────────────
+def corner(r, w, h, smooth=1.0):
+    """与外壳共用的连续曲率圆角，返回延伸长度与指数。"""
+    r = max(.01, min(r, w / 2, h / 2))
+    room = min(1, max(0, (min(w, h) / 2 / r - 1) / .528)) * smooth
+    return min(r * (1 + (.28 * smooth + .248 * room)), w / 2, h / 2), 2 + 1.08 * room
+
+
+def trace_box(g, x, y, w, h, r, smooth=1.0):
+    if not isinstance(r, tuple) and r <= 0:
+        g.rectangle(x, y, w, h)
+        return
+    radii = r if isinstance(r, tuple) else (r,) * 4
+    g.new_sub_path()
+    for k, (cx, cy, sx, sy) in enumerate(((x, y, 1, 1), (x + w, y, -1, 1), (x + w, y + h, -1, -1), (x, y + h, 1, -1))):
+        if radii[k] <= 0:
+            g.line_to(cx, cy)
+            continue
+        R, n = corner(radii[k], w, h, smooth)
+        steps = range(25) if k % 2 == 0 else range(24, -1, -1)
+        for i in steps:
+            a = math.pi / 2 * i / 24
+            u, v = math.cos(a) ** (2 / n), math.sin(a) ** (2 / n)
+            g.line_to(cx + sx * R * (1 - u), cy + sy * R * (1 - v))
+    g.close_path()
+
+
+def trace_poly(g, pts, r=0, closed=True):
+    n = len(pts)
+    radii = r if isinstance(r, (list, tuple)) else [r] * n
+    g.new_sub_path()
+    for i, p in enumerate(pts):
+        a, b = pts[i - 1], pts[(i + 1) % n]
+        if not closed and i in (0, n - 1) or radii[i] <= 0:
+            g.line_to(*p)
+            continue
+        la, lb = math.dist(a, p), math.dist(b, p)
+        cut = min(radii[i], la * .5, lb * .5)
+        ua, ub = ((a[0] - p[0]) / la, (a[1] - p[1]) / la), ((b[0] - p[0]) / lb, (b[1] - p[1]) / lb)
+        g.line_to(p[0] + ua[0] * cut, p[1] + ua[1] * cut)
+        q = cut * .42
+        g.curve_to(p[0] + ua[0] * q, p[1] + ua[1] * q, p[0] + ub[0] * q, p[1] + ub[1] * q,
+                   p[0] + ub[0] * cut, p[1] + ub[1] * cut)
+    if closed:
+        g.close_path()
+
+
+def trace_path(g, d):
+    """绝对坐标的 M L C Q Z。"""
+    toks = d.replace(',', ' ').split()
+    i = 0
+    cmd = 'M'
+    at = (0, 0)
+    while i < len(toks):
+        if toks[i].isalpha():
+            cmd = toks[i]
+            i += 1
+            if cmd == 'Z':
+                g.close_path()
+                continue
+        need = {'M': 2, 'L': 2, 'C': 6, 'Q': 4}[cmd]
+        v = [float(t) for t in toks[i:i + need]]
+        i += need
+        if cmd == 'M':
+            g.move_to(*v)
+            cmd = 'L'
+        elif cmd == 'L':
+            g.line_to(*v)
+        elif cmd == 'C':
+            g.curve_to(*v)
+        else:
+            x, y, u, w = v
+            g.curve_to(at[0] + (x - at[0]) * 2 / 3, at[1] + (y - at[1]) * 2 / 3,
+                       u + (x - u) * 2 / 3, w + (y - w) * 2 / 3, u, w)
+        at = tuple(v[-2:])
+
+
+def turned(g, angle, cx, cy):
+    if angle:
+        g.translate(cx, cy)
+        g.rotate(math.radians(angle))
+        g.translate(-cx, -cy)
+
+
+def box(x, y, w, h, r=0, turn=0, smooth=1.0):
+    def op(g):
+        turned(g, turn, x + w / 2, y + h / 2)
+        trace_box(g, x, y, w, h, r, smooth)
+        g.fill()
+    return op
+
+
+def disc(x, y, r, ry=None):
+    def op(g):
+        g.save()
+        g.translate(x, y)
+        g.scale(r, ry or r)
+        g.arc(0, 0, 1, 0, math.tau)
+        g.restore()
+        g.fill()
+    return op
+
+
+def ring(x, y, r, w, a0=0, a1=360, cap=True):
+    def op(g):
+        g.set_line_width(w)
+        g.set_line_cap(cairo.LINE_CAP_ROUND if cap else cairo.LINE_CAP_BUTT)
+        g.new_sub_path()
+        g.arc(x, y, r, math.radians(a0), math.radians(a1))
+        if a1 - a0 >= 360:
+            g.close_path()
+        g.stroke()
+    return op
+
+
+def poly(pts, r=0, turn=0, about=(512, 512)):
+    def op(g):
+        turned(g, turn, *about)
+        trace_poly(g, pts, r)
+        g.fill()
+    return op
+
+
+def wire(pts, w, r=0, closed=False, cap=True, turn=0, about=(512, 512)):
+    def op(g):
+        turned(g, turn, *about)
+        g.set_line_width(w)
+        g.set_line_cap(cairo.LINE_CAP_ROUND if cap else cairo.LINE_CAP_BUTT)
+        g.set_line_join(cairo.LINE_JOIN_ROUND)
+        trace_poly(g, pts, r, closed)
+        g.stroke()
+    return op
+
+
+def frame(x, y, w, h, r, line, turn=0):
+    """落在外框以内的描边矩形。"""
+    def op(g):
+        turned(g, turn, x + w / 2, y + h / 2)
+        g.set_line_width(line)
+        trace_box(g, x + line / 2, y + line / 2, w - line, h - line, max(1, r - line / 2))
+        g.stroke()
+    return op
+
+
+def shape(d, turn=0, about=(512, 512)):
+    def op(g):
+        turned(g, turn, *about)
+        trace_path(g, d)
+        g.fill()
+    return op
+
+
+def stroke(d, w, cap=True):
+    def op(g):
+        g.set_line_width(w)
+        g.set_line_cap(cairo.LINE_CAP_ROUND if cap else cairo.LINE_CAP_BUTT)
+        g.set_line_join(cairo.LINE_JOIN_ROUND)
+        trace_path(g, d)
+        g.stroke()
+    return op
+
+
+def zoom(op, k, cx, cy):
+    def scaled(g):
+        g.translate(cx, cy)
+        g.scale(k, k)
+        g.translate(-cx, -cy)
+        op(g)
+    return scaled
+
+
+def hole(op):
+    def cut(g):
+        g.set_operator(cairo.OPERATOR_CLEAR)
+        op(g)
+    return cut
+
+
+def gear(x, y, outer, inner, teeth, r=18, phase=0):
+    pts = []
+    for i in range(teeth):
+        a = math.tau * i / teeth + math.radians(phase)
+        half = math.pi / teeth
+        for rad, off in ((inner, -.62), (outer, -.36), (outer, .36), (inner, .62)):
+            pts.append((x + rad * math.sin(a + half * off), y - rad * math.cos(a + half * off)))
+    return poly(pts, r)
+
+
+def star(x, y, outer, inner, points=4, r=10, turn=0):
+    pts = [(x + (outer, inner)[i % 2] * math.sin(math.pi * i / points + math.radians(turn)),
+            y - (outer, inner)[i % 2] * math.cos(math.pi * i / points + math.radians(turn))) for i in range(points * 2)]
+    return poly(pts, r)
+
+
+# ── 画布 ────────────────────────────────────────────────────────────────
+class Canvas:
+    def __init__(self, px):
+        side, self.ss = SIZES[px]
+        self.px, self.n, self.k = px, px * self.ss, side * self.ss / 824
+        self.small, self.tiny, self.mid = px <= 24, px <= 16, px <= 48
+        self.img = np.zeros((self.n, self.n, 4), F)
+        grid = (np.arange(self.n, dtype=F) + .5 - self.n / 2) / self.k + 512
+        self.X, self.Y = np.meshgrid(grid, grid)
+        self.base = None
+        self.light = .5
+        self.shift = 0                          # 图形整体下移，设计单位
+        self.unit = self.ss / self.k            # 一个物理像素相当于多少设计单位
+
+    def line(self, width, pixels=1.0):
+        """笔画宽度，不低于给定的物理像素。"""
+        return max(width, pixels * self.unit)
+
+    def snap(self, v):
+        """吸附到最近的物理像素边界。"""
+        return (round((v - 512) / self.unit + self.px / 2) - self.px / 2) * self.unit + 512 if self.mid else v
+
+    def mask(self, *ops):
+        surface = cairo.ImageSurface(cairo.FORMAT_A8, self.n, self.n)
+        g = cairo.Context(surface)
+        g.translate(self.n / 2, self.n / 2)
+        g.scale(self.k, self.k)
+        g.translate(-512, self.shift - 512)
+        for op in ops:
+            g.save()
+            op(g)
+            g.restore()
+        surface.flush()
+        data = np.frombuffer(surface.get_data(), np.uint8).reshape(self.n, surface.get_stride())[:, :self.n]
+        return data.astype(F) / 255
+
+    def text(self, s, x, y, size, weight=700, font='sans', anchor='mm', turn=0):
+        """文字蒙版。只用于类型标识与字体相关图标。"""
+        f = face(font, max(1, round(size * self.k)), weight)
+        im = Image.new('L', (self.n, self.n))
+        at = ((x - 512) * self.k + self.n / 2, (y + self.shift - 512) * self.k + self.n / 2)
+        ImageDraw.Draw(im).text(at, s, 255, f, anchor)
+        if turn:
+            im = im.rotate(-turn, Image.BICUBIC, center=at)
+        return np.asarray(im, F) / 255
+
+    def blur(self, m, r):
+        r *= self.k
+        if r < .3:
+            return m
+        im = Image.fromarray((np.clip(m, 0, 1) * 255 + .5).astype(np.uint8))
+        return np.asarray(im.filter(ImageFilter.GaussianBlur(r)), F) / 255
+
+    def move(self, m, dx, dy):
+        dx, dy = round(dx * self.k), round(dy * self.k)
+        if not dx and not dy:
+            return m
+        out = np.zeros_like(m)
+        n = self.n
+        out[max(0, dy):n + min(0, dy), max(0, dx):n + min(0, dx)] = m[max(0, -dy):n - max(0, dy), max(0, -dx):n - max(0, dx)]
+        return out
+
+    def paint(self, m, colour, a=1.0):
+        rows, cols = np.flatnonzero(m.max(1)), np.flatnonzero(m.max(0))
+        if not len(rows):
+            return
+        s = np.s_[rows[0]:rows[-1] + 1, cols[0]:cols[-1] + 1]
+        m = m[s]
+        if callable(colour):
+            v = colour(self.X[s], self.Y[s])
+            rgb, alpha = v[..., :3], m * v[..., 3] * a
+        else:
+            *rgb, k = rgba(colour)
+            rgb, alpha = np.array(rgb, F), m * k * a
+        alpha = alpha[..., None]
+        part = self.img[s]
+        part *= 1 - alpha
+        part[..., :3] += rgb * alpha
+        part[..., 3:] += alpha
+
+    def drop(self, m, dy=10, blur=14, colour='#0b1730', a=.22, dx=0, within=None):
+        """投影只落在形体之外，半透明玻璃不会被自己的影子弄脏。"""
+        s = self.blur(self.move(m, dx, dy), blur) * (1 - m)
+        self.paint(s if within is None else s * within, colour, a)
+
+    def frost(self, m, blur):
+        """玻璃后方的画面先模糊，再叠玻璃自身的颜色。"""
+        im = Image.fromarray((np.clip(self.img, 0, 1) * 255 + .5).astype(np.uint8), 'RGBA')
+        b = np.asarray(im.filter(ImageFilter.GaussianBlur(blur * self.k)), F) / 255
+        m = m[..., None]
+        self.img = self.img * (1 - m) + b * m
+
+    def rim(self, m, width=9, bright=.6, back=.28, base=.10, colour='#ffffff', at=(-.52, -.85)):
+        """窄高光。朝向光源的一侧最亮，背侧有较弱的二次反光。"""
+        width = max(width, .75 * self.unit)
+        rows, cols = np.flatnonzero(m.max(1)), np.flatnonzero(m.max(0))
+        if not len(rows):
+            return
+        s = np.s_[max(0, rows[0] - 1):rows[-1] + 2, max(0, cols[0] - 1):cols[-1] + 2]
+        b = self.blur(m, width * .62)[s]
+        gy, gx = np.gradient(b)
+        norm = np.hypot(gx, gy) + 1e-6
+        facing = -(gx * at[0] + gy * at[1]) / norm
+        edge = np.clip((1 - b) * 2.1, 0, 1) ** 1.5 * m[s]
+        light = np.zeros_like(m)
+        light[s] = edge * (base + bright * np.clip(facing, 0, 1) ** 1.4 + back * np.clip(-facing, 0, 1) ** 1.6)
+        self.paint(light, colour)
+
+    def tile(self, top, bottom, light=.72, middle=None):
+        m = self.mask(box(100, 100, 824, 824, 824 * TILE['radius'], smooth=TILE['smoothing']))
+        if self.small:
+            self.drop(m, .45 * self.unit, .45 * self.unit, a=.20)
+        else:
+            self.drop(m, 11, 15, a=.24)
+            self.drop(m, 3, 3, a=.12)
+        self.paint(m, down(100, 924, *(x for x in (top, middle, bottom) if x)))
+        self.base, self.light = m, light
+
+    def glass(self, m, top='#ffffff', bottom='#ffffff98', shadow=.20, dy=9, blur=13, rim=.8, tint='#071a3c', span=None):
+        """一片玻璃：投影、上实下透的渐变、边缘高光。"""
+        rows = np.flatnonzero(m.max(1) > .02)
+        if not len(rows):
+            return
+        y0, y1 = span or (self.Y[rows[0], 0], self.Y[rows[-1], 0] + .01)
+        if shadow:
+            if self.small:
+                self.drop(m, .3 * self.unit, .5 * self.unit, tint, shadow * .7, within=self.base)
+            else:
+                self.drop(m, dy, blur, tint, shadow, within=self.base)
+        if self.small:
+            # 小尺寸保持实色，避免图形下半部发虚。
+            r, g, b, a = rgba(bottom)
+            bottom = (r, g, b, max(a, .88))
+        self.paint(m, down(y0, y1, top, bottom))
+        if rim and not self.small:
+            self.rim(m, 10, rim * .8, rim * .8, rim * .6)
+
+    def finish(self):
+        if self.base is not None and self.light:
+            m = self.base
+            if not self.small:
+                # 底部暗边与顶部窄高光，给出底板厚度。
+                self.rim(m, 8, .20, 0, 0, '#000713', at=(.12, .99))
+            self.rim(m, 11 if not self.small else 0, self.light * .75, self.light * .6, self.light * .55)
+        a = self.img.reshape(self.px, self.ss, self.px, self.ss, 4).mean((1, 3))
+        k = np.maximum(a[..., 3:], 1e-6)
+        out = np.concatenate([np.clip(a[..., :3] / k, 0, 1), a[..., 3:]], -1)
+        out[a[..., 3] < 1 / 510] = 0
+        return Image.fromarray((np.clip(out, 0, 1) * 255 + .5).astype(np.uint8), 'RGBA')
+
+
+FONTS = {'sans': [(ROOT / 'share/fonts/InterVariable.ttf', 0), ('/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc', 2)],
+         'han': [('/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc', 2)],
+         'serif': [('/usr/share/fonts/opentype/noto/NotoSerifCJK-Bold.ttc', 2), ('/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf', 0)]}
+
+
+def face(kind, size, weight):
+    for path, index in FONTS[kind]:
+        if Path(path).is_file():
+            f = ImageFont.truetype(str(path), size, index=index)
+            if 'Variable' in str(path):
+                f.set_variation_by_axes([14, weight])
+            return f
+    raise SystemExit('缺少绘制图标所需的字体 ' + kind)
+
+
+# ── 应用 ────────────────────────────────────────────────────────────────
+@icon('apps', 'org.gnome.Nautilus', 'system-file-manager')
+def files(c):
+    """两张纸插在一只玻璃袋里。"""
+    c.tile('#5cd6ff', '#1a66f2')
+    if c.small:
+        c.glass(c.mask(box(318, 226, 388, 420, 60)), '#ffffff', '#ffffff')
+        c.glass(c.mask(box(222, 500, 580, 296, 96)), '#d3ecff', '#b2daff', shadow=.5)
+        return
+    c.glass(c.mask(box(436, 214, 330, 440, 46, turn=10)), '#ffffffc0', '#ffffff90', shadow=.12)
+    page = c.mask(box(276, 224, 372, 470, 48, turn=-6))
+    c.glass(page, '#ffffff', '#f4faff', shadow=.22)
+    for y, w in ((318, 196), (376, 236)):
+        c.paint(c.mask(box(352, y, w, 26, 13, turn=-6)), '#2f86ee', .30)
+    pocket = c.mask(shape('M 192 560 C 192 522 218 500 256 500 L 380 500 C 446 500 444 568 512 568 C 580 568 578 500 644 500 '
+                          'L 768 500 C 806 500 832 522 832 560 L 832 718 C 832 786 798 818 732 818 L 292 818 C 226 818 192 786 192 718 Z'))
+    c.drop(pocket, 4, 16, '#07306f', .30, within=c.base)
+    c.frost(pocket, 20)
+    c.paint(pocket, down(500, 818, '#e9f6ffd0', '#9cd0ffb0'))
+    c.rim(pocket, 9, .9, .4, .22)
+
+
+def prompt(c, top, bottom, a, b):
+    c.tile(top, bottom, .5)
+    c.glass(c.mask(wire([(300, 372), (452, 506), (300, 640)], c.line(68, 1.9), 8)), a, b, shadow=.5, dy=10)
+
+
+@icon('apps', 'com.mitchellh.ghostty')
+def ghostty(c):
+    """提示符与一枚幽灵形光标。"""
+    prompt(c, '#454952', '#131418', '#9beaff', '#38a9ff')
+    x = 526
+    ghost = c.mask(shape(f'M {x} 480 C {x} 414 578 366 640 366 C 702 366 754 414 754 480 L 754 632 C 754 664 726 668 708 648 '
+                         f'C 698 637 688 637 678 648 C 660 668 620 668 602 648 C 592 637 582 637 572 648 C 554 668 {x} 664 {x} 632 Z'))
+    c.glass(ghost, '#ffffff', '#ffffffa0', shadow=.42, dy=10)
+    if not c.small:
+        c.paint(c.mask(disc(606, 486, 19, 29), disc(680, 486, 19, 29)), '#1d2027')
+
+
+@icon('apps', 'org.gnome.Ptyxis')
+def ptyxis(c):
+    prompt(c, '#4b58a8', '#11153c', '#ffffff', '#cfd6ff')
+    c.glass(c.mask(box(524, c.snap(596), 212, c.line(64, 1.9), 28)), '#a9b7ff', '#7c8dff', shadow=.45, dy=10)
+
+
+@icon('apps', 'utilities-terminal', 'org.gnome.Console')
+def terminal(c):
+    prompt(c, '#454952', '#131418', '#ffffff', '#d5dae4')
+    c.glass(c.mask(box(524, c.snap(596), 212, c.line(64, 1.9), 28)), '#9beaff', '#38a9ff', shadow=.45, dy=10)
+
+
+@icon('apps', 'org.regulus.settings', 'preferences-system')
+def settings(c):
+    """圆齿齿轮，内圈叠一片磨砂环。"""
+    c.tile('#c3c8d1', '#707684')
+    teeth = gear(512, 512, 316, 236, 8, 26) if c.small else gear(512, 512, 318, 250, 12, 18) if c.mid else gear(512, 512, 318, 262, 16, 13)
+    outer = c.mask(teeth, hole(disc(512, 512, 120 if c.small else 196 if c.mid else 206)))
+    c.glass(outer, '#ffffff', '#e4e8efdc', shadow=.32, dy=10)
+    if c.small:
+        return
+    inner = c.mask(disc(512, 512, 148) if c.mid else gear(512, 512, 186, 146, 11, 11, 9), hole(disc(512, 512, 76)))
+    c.glass(inner, '#ffffffc8', '#ffffff80', shadow=.22)
+    if not c.mid:
+        c.glass(c.mask(disc(512, 512, 34)), '#ffffff', '#ffffff98', shadow=.2)
+
+
+@icon('apps', 'org.gnome.Settings')
+def sliders(c):
+    """三道推杆。"""
+    c.tile('#8e97a9', '#3f4757', .42)
+    for x, y in ((324, 420), (512, 606), (700, 356)) if not c.small else ((352, 420), (672, 604)):
+        w = c.line(44, 1.4)
+        c.glass(c.mask(box(x - w / 2, 236, w, 552, w / 2)), '#ffffff66', '#ffffff4a', shadow=.12)
+        r = 86 if not c.small else 112
+        c.glass(c.mask(disc(x, y, r)), '#ffffff', '#dfe5efea', shadow=.36, dy=12)
+
+
+
+@icon('apps', 'org.regulus.apps')
+def launcher(c):
+    """四种基本形体代表不同应用。"""
+    c.tile('#ffffff', '#e2e7f0', .6)
+    r = 136 if not c.small else 140
+    a, b = 372, 652
+    sets = ((disc(a, a, r), '#66c3ff', '#1c6cff'), (box(b - r * .92, a - r * .92, r * 1.84, r * 1.84, r * .52), '#ffbf5c', '#ff7a18'),
+            (poly([(a, b - r * 1.08), (a + r * 1.16, b + r * .92), (a - r * 1.16, b + r * .92)], r * .42), '#6fe59b', '#17b35c'),
+            (poly([(b + r * 1.1 * math.sin(math.tau * i / 6), b - r * 1.1 * math.cos(math.tau * i / 6)) for i in range(6)], r * .30), '#ff93bd', '#f0386f'))
+    for op, top, bottom in sets:
+        m = c.mask(op)
+        if not c.small:
+            c.drop(m, 12, 16, bottom, .38, within=c.base)
+        c.paint(m, down(a - r, a + r, top, bottom) if op in (sets[0][0], sets[1][0]) else down(b - r, b + r, top, bottom))
+        if not c.small:
+            c.rim(m, 9, .75, .35, .18)
+
+
+@icon('apps', 'org.regulus.preview')
+def preview(c):
+    """一只眼睛，对应空格预览。"""
+    c.tile('#5cebd6', '#0c8fbe')
+    c.glass(c.mask(shape('M 196 536 C 184 520 184 504 196 488 C 282 366 390 310 512 310 C 634 310 742 366 828 488 C 840 504 840 520 828 536 '
+                         'C 742 658 634 714 512 714 C 390 714 282 658 196 536 Z')), '#ffffff', '#ffffffc4', shadow=.24)
+    r = 128 if not c.small else 140
+    c.paint(c.mask(disc(512, 512, r)), down(512 - r, 512 + r, '#0f7fa5', '#064a78'))
+    if not c.tiny:
+        c.paint(c.mask(disc(556, 464, 38 if not c.small else 52)), '#ffffff', .95)
+
+
+@icon('apps', 'org.regulus.capture')
+def capture(c):
+    """取景框与快门。"""
+    c.tile('#cfa2ff', '#6b32ea')
+    w, r, arm = c.line(56, 1.7), 92, 150
+    lo, hi = 256, 768
+    ops = []
+    for sx, sy in ((lo, lo), (hi, lo), (hi, hi), (lo, hi)):
+        dx, dy = (1 if sx == lo else -1), (1 if sy == lo else -1)
+        ops.append(wire([(sx + dx * arm, sy), (sx, sy), (sx, sy + dy * arm)], w, r))
+    c.glass(c.mask(*ops), '#ffffff', '#ffffffa8', shadow=.26)
+    c.glass(c.mask(disc(512, 512, 120 if not c.small else 132)), '#ffffff', '#ffffff92', shadow=.26)
+
+
+@icon('apps', 'org.regulus.clipboard')
+def clipboard(c):
+    """叠放的两页与金属夹。"""
+    c.tile('#ffd874', '#ff950f')
+    if not c.small:
+        c.glass(c.mask(box(344, 262, 392, 520, 56, turn=8)), '#ffffff9c', '#ffffff66', shadow=.12)
+    c.glass(c.mask(box(300, 262, 424, 540, 60)), '#ffffff', '#fff6e6', shadow=.24, tint='#5a2c00')
+    clip = c.mask(box(392, 206, 240, 132, 50))
+    c.glass(clip, '#8d95a3', '#5b6371', shadow=.28, tint='#3a1c00', rim=.6)
+    if c.tiny:
+        return
+    for y, w in ((436, 268), (530, 268), (624, 172)):
+        h = c.line(34, 1.1)
+        c.paint(c.mask(box(378, c.snap(y), w, h, h / 2)), '#f08a12', .62 if c.small else .46)
+
+
+@icon('apps', 'org.gnome.TextEditor', 'accessories-text-editor')
+def editor(c):
+    """底板就是纸，一支铅笔斜放其上。"""
+    c.tile('#ffffff', '#e8ecf3', .6)
+    for y, w in ((300, 548), (404, 470), (508, 330), (612, 250), (716, 180)) if not c.small else ((330, 520), (500, 300), (670, 200)):
+        h = c.line(28, 1)
+        c.paint(c.mask(box(232, c.snap(y), w, h, h / 2)), '#b9c3d2', .75)
+    k = 1 if not c.small else 1.22
+
+    def at(pts):
+        return [(560 + x * k, 520 + y * k) for x, y in pts]
+    turn, about = 42, (560, 520)
+    whole = c.mask(poly(at([(-62, -330), (62, -330), (62, 210), (0, 348), (-62, 210)]), [40, 40, 6, 20, 6], turn, about))
+    c.drop(whole, 16, 18, '#40230a', .30, within=c.base)
+    c.paint(c.mask(poly(at([(-62, 196), (62, 196), (62, 210), (0, 348), (-62, 210)]), [0, 0, 6, 20, 6], turn, about)), '#ffe2b8')
+    c.paint(c.mask(poly(at([(-24, 292), (24, 292), (0, 348)]), [0, 0, 12], turn, about)), '#3a3f4a')
+    body = c.mask(poly(at([(-62, -236), (62, -236), (62, 206), (-62, 206)]), 0, turn, about))
+    c.paint(body, linear(516, 474, 606, 566, '#ffd257', '#ffad1f', '#f58407'))
+    c.paint(c.mask(poly(at([(-62, -262), (62, -262), (62, -226), (-62, -226)]), 0, turn, about)), '#cdd4de')
+    c.paint(c.mask(poly(at([(-62, -330), (62, -330), (62, -258), (-62, -258)]), [40, 40, 0, 0], turn, about)), linear(700, 230, 790, 320, '#ff9d9d', '#ee5a66'))
+    if not c.small:
+        c.rim(whole, 8, .55, .1, .06)
+
+
+@icon('apps', 'org.gnome.Papers')
+def papers(c):
+    """摊开的两页与书签。"""
+    c.tile('#ff8d7a', '#e22a45')
+    right = c.mask(shape('M 512 350 C 584 296 700 284 798 308 C 816 312 824 324 824 342 L 824 676 C 824 698 810 708 790 704 C 694 688 588 696 512 748 Z'))
+    left = c.mask(shape('M 512 350 C 440 296 324 284 226 308 C 208 312 200 324 200 342 L 200 676 C 200 698 214 708 234 704 C 330 688 436 696 512 748 Z'))
+    c.glass(right, '#ffffffe0', '#ffffffa0', shadow=.22)
+    c.glass(left, '#ffffff', '#ffffffe6', shadow=.22)
+    c.paint(left * c.mask(box(430, 280, 82, 500)), linear(430, 0, 512, 0, '#e22a4500', '#c0203a66'))
+    if c.small:
+        c.paint(c.mask(box(512 - c.unit / 2, 340, c.unit, 420)), '#d8364c', .55)
+        return
+    for y in (396, 466, 536):
+        c.paint(c.mask(stroke(f'M 266 {y} Q 356 {y - 14} 444 {y + 18}', 26)), '#e4405a', .5)
+    c.glass(c.mask(poly([(640, 296), (724, 288), (724, 508), (682, 466), (640, 508)], 8)), '#ffe08a', '#ffb52e', shadow=.2)
+
+
+@icon('apps', 'org.gnome.Loupe', 'multimedia-photo-viewer')
+def loupe(c):
+    """整块底板就是一幅远山。"""
+    c.tile('#7ad8ff', '#bfeaff', .55)
+    b = c.base
+    c.glass(b * c.mask(disc(668, 340, 92 if not c.small else 112)), '#fff3b0', '#ffc23a', shadow=.18, tint='#a86a00')
+    c.glass(b * c.mask(shape('M 80 640 C 200 560 300 470 392 470 C 500 470 560 640 700 640 C 800 640 860 590 960 540 L 960 960 L 80 960 Z')),
+            '#57cfe0', '#1f8fc4', shadow=.16)
+    front = b * c.mask(shape('M 80 830 C 240 800 380 620 552 620 C 700 620 800 740 960 760 L 960 960 L 80 960 Z'))
+    c.frost(front, 10)
+    c.glass(front, '#4fdc9c', '#0e8f6a', shadow=.26)
+
+
+@icon('apps', 'org.gnome.Calculator', 'accessories-calculator')
+def calculator(c):
+    """四枚运算键。"""
+    c.tile('#717784', '#2a2d35', .54)
+    a, b = 372, 652
+    r = 126 if not c.small else 138
+    keys = c.mask(disc(a, a, r), disc(b, a, r), disc(a, b, r))
+    c.glass(keys, '#ffffff', '#dfe3eae0', shadow=.34, dy=12, span=(a - r, b + r))
+    c.glass(c.mask(disc(b, b, r)), '#ffc05a', '#ff830a', shadow=.34, dy=12, rim=.4)
+    w, d = c.line(30, 1.05), 54 if not c.small else 58
+    if c.tiny:
+        return
+    c.paint(c.mask(wire([(a - d, a), (a + d, a)], w), wire([(a, a - d), (a, a + d)], w), wire([(b - d, a), (b + d, a)], w),
+                   wire([(a - d * .8, b - d * .8), (a + d * .8, b + d * .8)], w), wire([(a - d * .8, b + d * .8), (a + d * .8, b - d * .8)], w)), '#353a45')
+    c.paint(c.mask(wire([(b - d, b - 25), (b + d, b - 25)], w), wire([(b - d, b + 25), (b + d, b + 25)], w)), '#ffffff')
+
+@icon('apps', 'org.gnome.Calendar')
+def calendar(c):
+    """月历：红色页眉与当天标记。"""
+    c.tile('#ffffff', '#e9edf3', .6)
+    top = c.snap(330)
+    c.paint(c.base * c.mask(box(60, 60, 904, top - 60)), down(100, top, '#ff8173', '#ee3148'))
+    size = 92 if not c.small else 128
+    grid = [(x, y) for y in (430, 566, 702) for x in (236, 390, 544, 698)] if not c.small else [(x, y) for y in (400, 604) for x in (236, 448, 660)]
+    for i, (x, y) in enumerate(grid):
+        if i == 0 and not c.small:
+            continue
+        today = i == (6 if not c.small else 4)
+        m = c.mask(box(x, y, size, size, size * .34))
+        if today:
+            c.glass(m, '#ff8173', '#ee3148', shadow=.25, tint='#7a0f20')
+        else:
+            c.paint(m, '#c3ccd9', .9 if i < 10 else .5)
+
+
+@icon('apps', 'org.gnome.clocks')
+def clocks(c):
+    c.tile('#484d59', '#101217', .52)
+    c.glass(c.mask(disc(512, 512, 310)), '#ffffff', '#dde3ec', shadow=.45, dy=12)
+    if not c.small:
+        ops = []
+        for i in range(12):
+            a = math.tau * i / 12
+            r0 = 236 if i % 3 else 218
+            ops.append(wire([(512 + r0 * math.sin(a), 512 - r0 * math.cos(a)), (512 + 262 * math.sin(a), 512 - 262 * math.cos(a))], 18 if i % 3 else 26))
+        c.paint(c.mask(*ops), '#8e98a8')
+    c.paint(c.mask(wire([(512, 512), (392, 428)], c.line(44, 1.4)), wire([(512, 512), (668, 400)], c.line(34, 1.2))), '#262b35')
+    if not c.tiny:
+        c.paint(c.mask(wire([(488, 452), (560, 700)], c.line(18, .8)), disc(512, 512, 30)), '#ff8a1f')
+
+
+@icon('apps', 'org.gnome.SystemMonitor', 'net.nokyan.Resources', 'utilities-system-monitor')
+def monitor(c):
+    """心跳曲线。"""
+    c.tile('#3a4d6e', '#0b1221', .52)
+    if not c.small:
+        ops = [box(100, y, 824, 5) for y in range(240, 860, 136)] + [box(x, 100, 5, 824) for x in range(240, 860, 136)]
+        c.paint(c.base * c.mask(*ops), '#a8c8ff', .10)
+    pts = [(196, 556), (330, 556), (404, 420), (500, 708), (606, 300), (690, 556), (828, 556)]
+    if c.small:
+        pts = [(210, 540), (350, 540), (450, 700), (580, 316), (680, 540), (814, 540)]
+    line = c.mask(wire(pts, c.line(50, 1.6), 14))
+    if not c.small:
+        c.paint(c.blur(line, 34) * c.base, '#2dff9a', .55)
+    c.glass(line, '#b4ffd2', '#27d880', shadow=.3, span=(300, 708))
+
+
+@icon('apps', 'org.gnome.DiskUtility')
+def disks(c):
+    """盘体、盘片与读写臂。"""
+    c.tile('#8fc0f2', '#2f64ac')
+    c.glass(c.mask(box(272, 190, 480, 644, 76)), '#ffffff', '#cbd5e3', shadow=.3)
+    platter = c.mask(disc(512, 420, 180))
+    c.paint(platter, radial(470, 370, 300, '#ffffff', '#b6c3d6', '#8495ad'))
+    if not c.small:
+        c.rim(platter, 12, .2, .9, .25)
+        c.paint(c.mask(ring(512, 420, 118, 8)), '#ffffff', .4)
+    c.paint(c.mask(disc(512, 420, 50)), '#4d5f7a')
+    c.paint(c.mask(disc(512, 420, 20)), '#e8eef6')
+    c.glass(c.mask(wire([(664, 690), (560, 500)], c.line(38, 1.2)), disc(664, 690, 52)), '#61728c', '#43526a', shadow=.2)
+    if not c.tiny:
+        c.paint(c.mask(box(334, 716, 150, c.line(40, 1), 20)), down(700, 760, '#5ff0a4', '#1fc874'))
+
+
+@icon('apps', 'org.gnome.baobab')
+def usage(c):
+    """空间占用环图。"""
+    c.tile('#ffffff', '#e5eaf2', .6)
+    at = -90
+    for share, a, b in ((.42, '#67c4ff', '#1f70ff'), (.24, '#69e6c4', '#12b489'), (.20, '#ffc766', '#ff8a14'), (.14, '#ff95c0', '#ee3d79')):
+        m = c.mask(ring(512, 512, 222, 150, at + 2.4, at + share * 360 - 2.4, cap=False))
+        if not c.small:
+            c.drop(m, 12, 16, b, .34, within=c.base)
+        c.paint(m, down(212, 812, a, b))
+        if not c.small:
+            c.rim(m, 9, .7, .3, .14)
+        at += share * 360
+
+
+@icon('apps', 'org.gnome.font-viewer')
+def fonts(c):
+    """字形与对齐标记。"""
+    c.tile('#6d9bff', '#2038cf')
+    c.glass(c.text('永', 512, 512, 520 if not c.small else 640, 700, 'han'), '#ffffff', '#ffffff98', shadow=.28)
+    if not c.small:
+        marks = [wire([(x, y - 34), (x, y + 34)], 16) for x, y in ((222, 238), (802, 786))] + [wire([(x - 34, y), (x + 34, y)], 16) for x, y in ((222, 238), (802, 786))]
+        c.paint(c.mask(*marks), '#ffffff', .6)
+
+
+@icon('apps', 'org.gnome.Characters')
+def characters(c):
+    c.tile('#ffc06a', '#ff6a2c')
+    omega = 'M 300 716 L 430 716 C 330 640 296 560 296 480 C 296 356 392 282 512 282 C 632 282 728 356 728 480 C 728 560 694 640 594 716 L 724 716'
+    c.glass(c.mask(stroke(omega, c.line(74, 1.9))), '#ffffff', '#ffffffa0', shadow=.26, tint='#6a1d00')
+
+
+@icon('apps', 'org.gnome.Software', 'system-software-install')
+def software(c):
+    """购物袋与向下箭头。"""
+    c.tile('#5fe6ae', '#0a9a66')
+    c.glass(c.mask(stroke('M 392 420 L 392 356 C 392 206 632 206 632 356 L 632 420', c.line(48, 1.4))), '#ffffffd0', '#ffffff', shadow=.16)
+    c.glass(c.mask(poly([(300, 380), (724, 380), (762, 800), (262, 800)], [64, 64, 86, 86])), '#ffffff', '#ffffffac', shadow=.24)
+    if not c.tiny:
+        w = c.line(52, 1.5)
+        c.paint(c.mask(wire([(512, 480), (512, 690)], w), wire([(424, 610), (512, 698), (600, 610)], w)), down(470, 710, '#19bd80', '#078257'))
+
+
+@icon('apps', 'system-software-update')
+def update(c):
+    """两段首尾相接的弧形箭头。"""
+    c.tile('#74dcff', '#1b67f0')
+    r, w, ops = 228, c.line(64, 1.7), []
+    for t in (0, 180):
+        k = math.radians(t - 40)
+        x, y, nx, ny = 512 + r * math.cos(k), 512 + r * math.sin(k), math.cos(k), math.sin(k)
+        ops.append(ring(512, 512, r, w, t - 44, t + 104))
+        s = w * 1.12
+        ops.append(poly([(x + ny * s * 1.55 - nx * s * .34, y - nx * s * 1.55 - ny * s * .34), (x + nx * s, y + ny * s), (x - nx * s, y - ny * s)], 16))
+    c.glass(c.mask(*ops), '#ffffff', '#ffffffa4', shadow=.24)
+    if not c.small:
+        c.glass(c.mask(disc(512, 512, 78)), '#ffffff', '#ffffff90', shadow=.2)
+
+
+@icon('apps', 'org.gnome.FileRoller')
+def archive(c):
+    """拉链封口的包裹。"""
+    c.tile('#f7d9a6', '#c1853f', .55)
+    if c.small:
+        c.paint(c.base * c.mask(box(c.snap(430), 90, c.snap(594) - c.snap(430), 850)), '#7c4d1c', .55)
+        n, h = 4 if not c.tiny else 3, c.unit
+        c.paint(c.mask(*(box(c.snap(430), c.snap(170) + i * 2 * h, c.snap(594) - c.snap(430), h) for i in range(n))), '#ffffff', .92)
+        c.glass(c.mask(box(c.snap(430), c.snap(600), c.snap(594) - c.snap(430), 230, 60)), '#ffffff', '#ffffff', shadow=.4)
+        return
+    n, h = 9, 60
+    c.paint(c.base * c.mask(box(440, 90, 144, 850)), linear(440, 0, 584, 0, '#8a5a2a66', '#6b421a22', '#8a5a2a66'))
+    teeth = c.mask(*(box(446 if i % 2 else 512, 118 + i * (h + 16), 66, h, 16) for i in range(n)))
+    c.glass(teeth, '#ffffff', '#e7edf5', shadow=.25, tint='#4a2a06', span=(100, 924))
+    if not c.small:
+        c.glass(c.mask(box(436, 688, 152, 190, 58), hole(box(482, 764, 60, 76, 26))), '#ffffff', '#cfd8e4', shadow=.32, tint='#4a2a06', rim=.4)
+
+
+@icon('apps', 'org.gnome.Logs')
+def logs(c):
+    c.tile('#ffffff', '#e6ebf2', .6)
+    rows = ((300, 372, '#6be39c', '#18b35d'), (442, 300, '#78c8ff', '#1f78ff'), (584, 404, '#ffc766', '#ff8a14'), (726, 250, '#ff9a95', '#ec3a48'))
+    if c.small:
+        rows = ((300, 330, *rows[0][2:]), (512, 330, *rows[1][2:]), (724, 230, *rows[2][2:]))
+    for y, w, a, b in rows:
+        c.glass(c.mask(disc(276 if not c.small else 290, y, 42 if not c.small else 62)), a, b, shadow=.22, tint=b)
+        h = c.line(38, 1.3)
+        c.paint(c.mask(box(372 if not c.small else 410, c.snap(y - h / 2), w, h, h / 2)), '#aeb9c9', .85)
+
+
+@icon('apps', 'org.gnome.SimpleScan')
+def scan(c):
+    """纸张穿过一道扫描光。"""
+    c.tile('#5f7294', '#18202f', .54)
+    c.glass(c.mask(box(316, 196, 392, 420, 46)), '#ffffff', '#e8edf4', shadow=.3)
+    if not c.small:
+        for y, w in ((280, 232), (346, 264), (412, 180)):
+            c.paint(c.mask(box(380, y, w, 26, 13)), '#9fb0c6', .7)
+    beam = c.mask(box(220, 512, 584, c.line(26, 1.2), 13))
+    if not c.small:
+        c.paint(c.blur(beam, 40) * c.base, '#38e0ff', .9)
+    bed = c.mask(box(204, 536, 616, 244, 84))
+    c.frost(bed, 18)
+    c.glass(bed, '#dff3ffd8', '#8fa6c6c0', shadow=.36, dy=12, rim=.7)
+    c.paint(beam, linear(220, 0, 804, 0, '#49d8ff', '#e6fdff', '#49d8ff'))
+    if not c.tiny:
+        c.paint(c.mask(disc(730, 700, 24)), '#38e08c')
+
+@icon('apps', 'org.gnome.seahorse.Application')
+def keys(c):
+    c.tile('#7fe8cf', '#139080')
+    ops = [disc(396, 396, 164), box(420, 352, 440, 88, 26), box(700, 400, 66, 128, 18), box(796, 400, 64, 96, 18), hole(disc(352, 396, 50))]
+
+    def key(g):
+        turned(g, 45, 396, 396)
+        for op in ops:
+            g.save()
+            op(g)
+            g.restore()
+    c.glass(c.mask(key), '#ffffff', '#ffffff9c', shadow=.26)
+
+
+@icon('apps', 'org.gnome.Yelp', 'help-browser')
+def guide(c):
+    """救生圈。"""
+    c.tile('#86d3ff', '#2470ee')
+    body = c.mask(ring(512, 512, 218, 176))
+    c.glass(body, '#ffffff', '#e4eaf3', shadow=.3)
+    bands = c.mask(*(ring(512, 512, 218, 176, a - 21, a + 21, cap=False) for a in (45, 135, 225, 315)))
+    c.paint(bands, down(200, 824, '#ff8a7e', '#e8304a'))
+    if not c.small:
+        c.rim(body, 12, .75, .3, .1)
+
+
+@icon('apps', 'org.gnome.tweaks')
+def tweaks(c):
+    """旋钮与刻度弧。"""
+    c.tile('#a9b4ff', '#4d55e0')
+    w = c.line(48, 1.5)
+    c.paint(c.mask(ring(512, 540, 286, w, 140, 400)), '#ffffff', .34)
+    c.glass(c.mask(ring(512, 540, 286, w, 140, 300)), '#ffffff', '#ffffffb4', shadow=.12)
+    c.glass(c.mask(disc(512, 540, 186)), '#ffffff', '#d8def0', shadow=.34, dy=14)
+    a = math.radians(300)
+    c.paint(c.mask(wire([(512 + r * math.cos(a), 540 + r * math.sin(a)) for r in (74, 140)], c.line(36, 1.2))), '#4d55e0')
+
+
+@icon('apps', 'org.gnome.Extensions', 'org.gnome.Shell.Extensions')
+def extensions(c):
+    c.tile('#9df0a4', '#25a452')
+    m = c.mask(box(268, 340, 428, 428, 58), disc(482, 330, 76), disc(706, 554, 76), hole(disc(268, 554, 66)), hole(disc(482, 770, 66)))
+    c.glass(m, '#ffffff', '#ffffff9e', shadow=.26)
+
+
+@icon('apps', 'org.gnome.Sysprof')
+def profiler(c):
+    """火焰图。"""
+    c.tile('#ffb972', '#e4462a')
+    h, gap = (84, 18) if not c.small else (118, 41)
+    rows = (((222, 580),), ((222, 330), (574, 228)), ((222, 214), (574, 130)), ((222, 118),)) if not c.small else (((222, 580),), ((222, 330), (610, 192)), ((222, 190),))
+    y = 722 if not c.small else 690
+    for i, row in enumerate(rows):
+        for x, w in row:
+            c.glass(c.mask(box(x, c.snap(y), w, h, 24)), '#ffffff', '#fffffff0' if i < 1 else '#ffffffcc', shadow=.16, tint='#5a1200')
+        y -= h + gap
+
+
+@icon('apps', 'preferences-system-network')
+def network(c):
+    """经纬线地球。"""
+    c.tile('#66d2ff', '#2352e4')
+    w = c.line(38, 1.25)
+
+    def arc(rx):
+        def op(g):
+            g.save()
+            g.translate(512, 512)
+            g.scale(rx, 282)
+            g.arc(0, 0, 1, 0, math.tau)
+            g.restore()
+            g.set_line_width(w)
+            g.stroke()
+        return op
+    ops = [ring(512, 512, 282, w), arc(128), wire([(230, 512), (794, 512)], w, cap=False)]
+    if not c.small:
+        ops += [wire([(512, 230), (512, 794)], w, cap=False), stroke('M 282 372 C 420 420 604 420 742 372', w, False), stroke('M 282 652 C 420 604 604 604 742 652', w, False)]
+    c.glass(c.mask(*ops), '#ffffff', '#ffffffa0', shadow=.24)
+
+
+@icon('apps', 'preferences-desktop-locale')
+def language(c):
+    """两只对话气泡。"""
+    c.tile('#8be0ff', '#3275ea')
+    x, y, w, h, t = (412, 420, 420, 324, 220) if not c.small else (214, 236, 596, 460, 380)
+    if not c.small:
+        back = c.mask(box(196, 220, 400, 316, 112), poly([(290, 500), (380, 520), (268, 604)], 16))
+        c.glass(back, '#ffffffb8', '#ffffff80', shadow=.14)
+        c.paint(c.text('A', 380, 380, 210, 700), '#2a63cf', .8)
+    front = c.mask(box(x, y, w, h, 116), poly([(x + w * .60, y + h - 34), (x + w * .84, y + h - 60), (x + w * .84, y + h + 78)], 16))
+    if not c.small:
+        c.frost(front, 14)
+    c.glass(front, '#ffffff', '#fffffff0', shadow=.26)
+    c.paint(c.text('文', x + w / 2, y + h / 2, t, 700, 'han'), down(y, y + h, '#3a8bff', '#1f57d6'))
+
+
+# 文稿、表格、演示、绘图同属一套：同一光照，各自的内容结构。
+def sheet_lines(c, x, y, widths, colour, a=.45, h=28, step=66):
+    for i, w in enumerate(widths):
+        t = c.line(h, 1)
+        c.paint(c.mask(box(x, c.snap(y + i * step), w, t, t / 2)), colour, a)
+
+
+@icon('apps', 'libreoffice-writer')
+def writer(c):
+    """稿纸与笔尖。"""
+    c.tile('#69bdff', '#1a58dc')
+    if c.small:
+        c.glass(c.mask(box(276, 200, 472, 624, 66)), '#ffffff', '#f2f7ff', shadow=.4)
+        sheet_lines(c, 370, 320, (284, 284, 180), '#1f62e2', .85, 40, 150)
+        return
+    c.glass(c.mask(box(272, 188, 424, 640, 58)), '#ffffff', '#f1f7ff', shadow=.28)
+    c.paint(c.mask(box(340, 274, 210, 46, 23)), down(270, 320, '#4a9dff', '#1f62e2'))
+    sheet_lines(c, 340, 372, (288, 288, 250, 288, 170), '#6f9bdd', .55)
+
+    def at(op):
+        def placed(g):
+            g.translate(676, 640)
+            g.scale(.94, .94)
+            g.rotate(math.radians(42))
+            op(g)
+        return placed
+    tip = c.mask(at(shape('M 0 226 C -20 130 -86 84 -86 6 L -58 -112 L 58 -112 L 86 6 C 86 84 20 130 0 226 Z')))
+    grip = c.mask(at(box(-72, -222, 144, 112, 30)))
+    whole = np.maximum(tip, grip)
+    c.drop(whole, 12, 16, '#06245c', .36, within=c.base)
+    c.paint(grip, linear(720, 440, 860, 560, '#ffd873', '#ffa41f'))
+    c.paint(tip, linear(620, 560, 760, 720, '#4e93ff', '#0b358f'))
+    c.rim(whole, 9, .6, .3, .12)
+    c.paint(c.mask(at(box(-7, 30, 14, 170, 7)), at(disc(0, 26, 22))), '#ffffff', .9)
+
+
+@icon('apps', 'libreoffice-calc')
+def calc(c):
+    """单元格。"""
+    c.tile('#6be898', '#0f8f4a')
+    outer = c.mask(box(222, 242, 580, 540, 74))
+    c.drop(outer, 10, 16, '#04361a', .28, within=c.base)
+    n, gap = 3, c.line(18, 1)
+    xs = [c.snap(222 + i * (580 + gap) / n) for i in range(n + 1)]
+    ys = [c.snap(242 + i * (540 + gap) / n) for i in range(n + 1)]
+    for r in range(n):
+        for k in range(n):
+            m = outer * c.mask(box(xs[k], ys[r], xs[k + 1] - xs[k] - gap, ys[r + 1] - ys[r] - gap, 8))
+            c.paint(m, '#ffffff', 1 if r == 0 or k == 0 else (.92 if (r, k) == (1, 2) else .66))
+    if not c.small:
+        c.paint(c.mask(box(666, 494, 80, 28, 14)), '#0f9a50', .9)
+        c.rim(outer, 9, .3, .2, .05)
+
+
+@icon('apps', 'libreoffice-impress')
+def impress(c):
+    """投影幕与扇形图。"""
+    c.tile('#ffc067', '#ef4d1c')
+    w = c.line(44, 1.3)
+    c.glass(c.mask(wire([(512, 640), (396, 812)], w), wire([(512, 640), (628, 812)], w), wire([(512, 200), (512, 260)], w)), '#ffffffd8', '#ffffffb8', shadow=.16, tint='#5a1700')
+    c.glass(c.mask(box(204, 242, 616, 420, 62)), '#ffffff', '#fff5ec', shadow=.26, tint='#5a1700')
+    x, r = (382, 124) if not c.small else (512, 150)
+    c.paint(c.mask(ring(x, 456, r / 2, r, 0, 270, cap=False)), down(330, 576, '#ff9e45', '#ee4b1b'))
+    c.paint(c.mask(ring(x + 16, 440, r / 2, r, 272, 358, cap=False)), '#ffc88f')
+    if not c.small:
+        sheet_lines(c, 562, 372, (190, 150, 190), '#f08a4a', .5, 30, 68)
+
+
+@icon('apps', 'libreoffice-draw')
+def draw(c):
+    """带控制柄的曲线。"""
+    c.tile('#ffe36e', '#f59a08')
+    curve = 'M 268 716 C 268 420 756 604 756 308'
+    if not c.small:
+        c.paint(c.mask(wire([(268, 716), (268, 420)], 14), wire([(756, 308), (756, 604)], 14)), '#ffffff', .8)
+    c.glass(c.mask(stroke(curve, c.line(66, 1.7))), '#ffffff', '#ffffffdc', shadow=.26, tint='#5a3200')
+    if not c.small:
+        c.glass(c.mask(disc(268, 420, 34), disc(756, 604, 34)), '#ffffff', '#ffffffa8', shadow=.2, tint='#5a3200')
+    s = 60 if not c.small else 84
+    for x, y in ((268, 716), (756, 308)):
+        node = c.mask(box(x - s, y - s, 2 * s, 2 * s, s * .5))
+        c.glass(node, '#ff9a4a', '#e8560a', shadow=.3, tint='#5a3200', rim=.4)
+
+
+@icon('apps', 'libreoffice-startcenter')
+def office(c):
+    """三类文稿。"""
+    c.tile('#ffffff', '#e4e9f1', .6)
+    for turn, a, b, dx in ((-17, '#6be898', '#12a556', -112), (17, '#ffc067', '#f0571f', 112), (0, '#69bdff', '#1a58dc', 0)):
+        m = c.mask(box(338 + dx, 264 + abs(dx) * .18, 348, 480, 62, turn))
+        if not c.small:
+            c.drop(m, 12, 18, '#24344f', .26, within=c.base)
+        c.paint(m, down(264, 760, a, b))
+        c.rim(m, 9, .7, .3, .14)
+    if not c.tiny:
+        sheet_lines(c, 412, 386, (200, 200, 128), '#ffffff', .92, 36, 88)
+
+# ── 位置 ────────────────────────────────────────────────────────────────
+def folder(c, opened=False, tones=('#79c2f0', '#4796d4', '#97d6fb', '#58a7e4')):
+    """前后两层，中间露出一线纸边。返回正面蒙版与标记中心。"""
+    dark, darker, light, deep = tones
+    L, R, B = c.snap(76), c.snap(948 if not opened else 868), c.snap(865)
+    T, S, front = c.snap(159), c.snap(225), c.snap(297)
+    if c.small:
+        S, front = T + c.unit * (1 if c.tiny else 1.5), T + c.unit * (2 if c.tiny else 3)
+    r = 60 if not c.small else 1.5 * c.unit
+    q = r * .42
+    x = L + 236 if not c.small else c.snap(L + 250)
+    low, turn = (B - 90, '') if not opened else (B - r, f'C {R} {B - q} {R - q} {B} {R - r} {B} L {L + r} {B} C {L + q} {B} {L} {B - q}')
+    back = shape(f'M {L} {T + r} C {L} {T + q} {L + q} {T} {L + r} {T} L {x} {T} C {x + 50} {T} {x + 56} {S} {x + 112} {S} '
+                 f'L {R - r} {S} C {R - q} {S} {R} {S + q} {R} {S + r} L {R} {low} {turn} {"" if opened else "L"} {L} {low} Z')
+    if opened:
+        pts = [(L + 96, c.snap(431)), (c.snap(948), c.snap(431)), (R - 10, B), (L, B)]
+        panel, top = poly(pts, [48, 48, 58, 58]), c.snap(431)
+    else:
+        panel, top = box(L, front, R - L, B - front, 64 if not c.small else 1.6 * c.unit), front
+    b, f = c.mask(back), c.mask(panel)
+    whole = np.maximum(b, f)
+    if c.small:
+        c.drop(whole, .4 * c.unit, .45 * c.unit, '#0c2b4c', .26)
+    else:
+        c.drop(whole, 12, 15, '#0c2b4c', .28)
+        c.drop(whole, 3, 3, '#0c2b4c', .16)
+    c.paint(b, down(T, top + 120, dark, darker))
+    if not c.tiny:
+        c.rim(b, 6, .5, 0, .05)
+        inset = 34 if not c.small else c.unit
+        paper = c.mask(box(L + inset, S + (28 if not c.small else c.unit * .75), R - L - 2 * inset, 300 if not opened else B - S - 90, 34 if not c.small else c.unit * .7))
+        c.paint(paper, down(S + 28, S + 140, '#ffffff', '#e3edf6'))
+    c.drop(f, -4, 9, '#0c2b4c', .20, within=whole)
+    c.paint(f, down(top, B, light, deep))
+    c.rim(f, 6, .85, 0, .06, at=(-.1, -.99))
+    c.rim(f, 7, .30, 0, 0, '#0d4677', at=(0, 1))
+    return f, (512 if not opened else 526, (top + B) / 2)
+
+
+def emboss(c, f, at, *ops):
+    """压印标记：主体略深，上沿内影，下沿一线反光。"""
+    k = 1.42 if c.tiny else 1.22 if c.small else 1.06 if c.mid else 1
+    dx, dy = at[0] - 512, at[1] - 586
+
+    def lay(g):
+        g.translate(dx, dy)
+        for op in ops:
+            g.save()
+            zoom(op, k, 512, 586)(g)
+            g.restore()
+    m = c.mask(lay) * f
+    if c.small:
+        c.paint(m, '#1c639f', .82 if c.tiny else .72)
+        return
+    c.paint(f * (1 - m) * c.move(m, 0, 5), '#ffffff', .42)
+    c.paint(m, '#246fae', .52)
+    c.paint(m * (1 - c.move(m, 0, 6)), '#0b3a66', .34)
+
+
+def pen(c):
+    """压印线宽。放大过的小尺寸按最终像素折算。"""
+    return c.line(33, .78 if c.tiny else .86 if c.small else 1)
+
+
+@icon('places', 'folder', 'inode-directory', 'folder-saved-search', large=True)
+def plain_folder(c):
+    folder(c)
+
+
+@icon('places', 'folder-open')
+def folder_open(c):
+    folder(c, True)
+
+
+@icon('places', 'folder-drag-accept', 'folder-visiting')
+def folder_accept(c):
+    f, at = folder(c, True, ('#5cb4f4', '#2b83d8', '#7cc9ff', '#2f8df0'))
+    w = pen(c)
+    emboss(c, f, at, wire([(512, 500), (512, 660)], w), wire([(440, 596), (512, 668), (584, 596)], w))
+
+
+@icon('places', 'folder-documents')
+def folder_documents(c):
+    f, at = folder(c)
+    w = pen(c)
+    emboss(c, f, at, wire([(416, 446), (520, 446), (608, 534), (608, 726), (416, 726)], w, 30, True), wire([(520, 450), (520, 534), (604, 534)], w, 18))
+
+
+@icon('places', 'folder-download', 'folder-downloads')
+def folder_download(c):
+    f, at = folder(c)
+    w = pen(c)
+    if c.tiny:
+        emboss(c, f, at, wire([(512, 492), (512, 668)], w * 1.3), wire([(432, 604), (512, 684), (592, 604)], w * 1.3))
+        return
+    emboss(c, f, at, ring(512, 586, 142, w), wire([(512, 516), (512, 650)], w), wire([(456, 600), (512, 656), (568, 600)], w))
+
+
+@icon('places', 'folder-pictures')
+def folder_pictures(c):
+    f, at = folder(c)
+    w = pen(c)
+    emboss(c, f, at, frame(360, 466, 304, 240, 54, w), disc(444, 540, 25), wire([(384, 676), (474, 596), (540, 654), (586, 616), (644, 672)], w, 12))
+
+
+@icon('places', 'folder-music')
+def folder_music(c):
+    f, at = folder(c)
+    w = pen(c)
+    emboss(c, f, at, disc(424, 690, 42, 34), disc(568, 656, 42, 34), wire([(450, 686), (450, 492), (594, 456), (594, 652)], w, 14), poly([(450, 492), (594, 456), (594, 510), (450, 546)]))
+
+
+@icon('places', 'folder-videos')
+def folder_videos(c):
+    f, at = folder(c)
+    w = pen(c)
+    emboss(c, f, at, frame(356, 472, 312, 228, 56, w), poly([(474, 526), (578, 586), (474, 646)], 18))
+
+
+@icon('places', 'folder-templates')
+def folder_templates(c):
+    f, at = folder(c)
+    w = pen(c)
+    emboss(c, f, at, wire([(416, 446), (532, 446), (608, 522), (608, 726), (416, 726)], w, 30, True), wire([(512, 548), (512, 664)], w), wire([(454, 606), (570, 606)], w))
+
+
+@icon('places', 'folder-publicshare')
+def folder_share(c):
+    f, at = folder(c)
+    front = [disc(512, 506, 58), shape('M 400 712 C 400 632 444 588 512 588 C 580 588 624 632 624 712 Z')]
+    if c.small:
+        emboss(c, f, at, *front)
+        return
+    sides = [op for s in (-1, 1) for op in (disc(512 + s * 124, 536, 42), box(512 + s * 124 - 74, 598, 148, 114, (60, 60, 0, 0)))]
+    gap = [hole(zoom(op, 1.24, 512, 640)) for op in front]
+    emboss(c, f, at, *sides, *gap, *front)
+
+
+@icon('places', 'folder-remote', 'network-server-folder')
+def folder_remote(c):
+    f, at = folder(c)
+    w = pen(c)
+
+    def meridian(g):
+        g.save()
+        g.translate(512, 586)
+        g.scale(62, 142)
+        g.arc(0, 0, 1, 0, math.tau)
+        g.restore()
+        g.set_line_width(w)
+        g.stroke()
+    ops = [ring(512, 586, 142, w), wire([(370, 586), (654, 586)], w, cap=False)]
+    emboss(c, f, at, *(ops if c.tiny else ops + [meridian]))
+
+
+@icon('places', 'user-home', 'folder-home')
+def folder_home(c):
+    f, at = folder(c)
+    w = pen(c)
+    if c.small:
+        emboss(c, f, at, poly([(512, 446), (664, 588), (612, 588), (612, 716), (412, 716), (412, 588), (360, 588)], 14))
+        return
+    emboss(c, f, at, wire([(366, 592), (512, 456), (658, 592)], w, 14), wire([(414, 566), (414, 716), (610, 716), (610, 566)], w, 34), wire([(512, 640), (512, 706)], w))
+
+
+@icon('places', 'user-desktop')
+def folder_desktop(c):
+    f, at = folder(c)
+    w = pen(c)
+    emboss(c, f, at, frame(352, 460, 320, 244, 58, w), box(424, 632, 176, max(28, w * .9), 14))
+
+
+@icon('places', 'folder-recent', 'document-open-recent')
+def folder_recent(c):
+    f, at = folder(c)
+    w = pen(c)
+    emboss(c, f, at, ring(512, 586, 142, w), wire([(512, 508), (512, 590), (572, 622)], w))
+
+
+def bin_shape(c, full):
+    """半透明废纸篓。先画内壁与纸团，再叠磨砂正面。"""
+    top, bottom = c.snap(212), c.snap(872)
+    ry = 58 if not c.small else c.unit * (.9 if c.tiny else 1.3)
+    a, b = 306, 226
+    mouth = c.mask(disc(512, top, a, ry))
+    body = c.mask(shape(f'M {512 - a} {top} L {512 - b} {bottom - 66} C {512 - b + 8} {bottom - 10} {512 - 90} {bottom + 6} 512 {bottom + 6} '
+                        f'C {512 + 90} {bottom + 6} {512 + b - 8} {bottom - 10} {512 + b} {bottom - 66} L {512 + a} {top} Z'))
+    whole = np.maximum(mouth, body)
+    c.drop(whole, 12, 16, '#101c2e', .26) if not c.small else c.drop(whole, .4 * c.unit, .5 * c.unit, '#101c2e', .3)
+    c.paint(whole, down(top, bottom, *(('#aab6c65c', '#eef3f880') if not c.small else ('#b7c2d0d8', '#d8e0eac8'))))
+    c.paint(mouth, down(top - ry, top + ry, *(('#7f8da2c0', '#a9b6c67a') if not c.small else ('#66758c', '#8fa0b6'))))
+    if full and not c.small:
+        balls = (((366, 270), 114, 11), ((654, 266), 116, 5), ((508, 240), 118, 8), ((436, 346), 116, 3), ((588, 356), 122, 7))
+        for (x, y), r, seed in balls:
+            pts = [(x + r * (1 - .16 * ((i * seed) % 4) / 3) * math.cos(math.tau * i / 9 + seed), y + r * (1 - .16 * ((i * seed) % 4) / 3) * math.sin(math.tau * i / 9 + seed)) for i in range(9)]
+            m = c.mask(poly(pts, 16))
+            c.drop(m, 8, 12, '#1c2a3e', .46, within=None if y < top else whole)
+            c.paint(m, down(y - r, y + r, '#ffffff', '#b4c1d1'))
+            folds = [wire([(x + r * .1, y - r * .1), pts[k]], c.line(10, .7)) for k in (0, 3, 5, 7)]
+            c.paint(m * c.mask(*folds), '#7f90a7', .62)
+            c.paint(np.clip(m * (1 - c.blur(m, 5)) * 2, 0, 1), '#5f7088', .42)
+    front = body * (1 - c.mask(disc(512, top, a - (16 if not c.small else 0), ry * (.8 if not c.small else 1))))
+    c.frost(front, (12 if not full else 7) if not c.small else 0)
+    if c.small:
+        c.paint(front, linear(206, 0, 818, 0, (0, '#dfe6efd9'), (.18, '#ffffffc8'), (.5, '#f3f7fbb4'), (.82, '#ffffffc0'), (1, '#c9d3dfd9')))
+        c.paint(front, down(top, bottom, '#ffffff00', '#a9b7c955'))
+    else:
+        # 玻璃桶壁：两侧厚、中间薄，越往下越亮。
+        c.paint(front, linear(206, 0, 818, 0, (0, '#ffffffa8'), (.14, '#ffffff62'), (.5, '#ffffff40'), (.86, '#ffffff62'), (1, '#e4eaf2a8')))
+        c.paint(front, down(top + 120, bottom, '#ffffff00', '#ffffff9c'))
+    if full and not c.small:
+        # 纸团隔着桶壁隐约可见。
+        for (x, y), r, _ in balls[3:]:
+            m = front * c.blur(c.mask(disc(x, y + 60, r * .92)), 9)
+            c.paint(m, down(y - 60, y + 200, '#7b8ca3', '#7b8ca300'), .30)
+    ribs = (-.62, -.32, 0, .32, .62) if not c.small else (-.42, 0, .42)
+    lines = c.mask(*(wire([(512 + a * k * .93, top + ry + 46), (512 + b * k * .93, bottom - 60)], c.line(17, .8)) for k in ribs))
+    c.paint(front * lines, '#7e8ea4', .34 if not c.small else .5)
+    if not c.small:
+        c.paint(front * c.move(lines, 9, 0) * (1 - lines), '#ffffff', .55)
+        c.rim(whole, 10, .75, .55, .45)
+    edge = max(24, c.unit * .9)
+
+    def lip(g):
+        g.save()
+        g.translate(512, top)
+        g.scale(a - edge / 2, ry - edge / 4)
+        g.arc(0, 0, 1, 0, math.tau)
+        g.restore()
+        g.set_line_width(edge)
+        g.stroke()
+
+    def near(g):
+        g.rectangle(0, top - 2, 1024, 200)
+        g.fill()
+    m = c.mask(lip)
+    if full:
+        # 纸团伸出时，后沿被挡住，只保留前沿。
+        m = m * c.mask(near)
+    c.drop(m, 4, 5, '#22324a', .4, within=whole)
+    c.paint(m, down(top - ry, top + ry, '#eef3f8', '#ffffff'))
+    if full and c.small:
+        # 小尺寸：两三团白纸填满桶口，彼此以深色缝隙分开。
+        u = c.unit
+        spots = ((-1.5, .1), (1.5, .1)) if c.tiny else ((-3.1, .2), (3.1, .2), (0, -.35))
+        for dx, dy in spots:
+            r = u * (1.62 if c.tiny else 2.05)
+            m = c.mask(disc(512 + dx * u, top + dy * u, r, r * (.95 if c.tiny else .85))) * (1 - c.mask(disc(512, top + ry + 1.6 * u, a, 1.6 * u)))
+            c.drop(m, 0, .35 * u, '#33435a', .85, within=np.maximum(whole, m))
+            c.paint(m, down(top - r, top + r, '#ffffff', '#dbe3ec'))
+            c.paint(np.clip(m * (1 - c.blur(m, .5 * u)) * 2, 0, 1), '#5f7088', .55)
+    # 白底上仍要看得见轮廓。
+    out = whole * (1 - c.blur(whole, 5 if not c.small else .35 * c.unit))
+    c.paint(np.clip(out * 2, 0, 1), '#5f7088', .34 if not c.small else .7)
+
+
+@icon('places', 'user-trash', large=True)
+def trash(c):
+    bin_shape(c, False)
+
+
+@icon('places', 'user-trash-full', large=True)
+def trash_full(c):
+    bin_shape(c, True)
+
+
+# ── 设备 ────────────────────────────────────────────────────────────────
+def slab(c, x, y, w, h, r, top='#fbfcfe', bottom='#c3ccd9', line=.4):
+    """浅色金属机身。"""
+    m = c.mask(box(x, c.snap(y), w, c.snap(y + h) - c.snap(y), r))
+    if c.small:
+        c.drop(m, .4 * c.unit, .5 * c.unit, '#0f1c30', .3)
+    else:
+        c.drop(m, 12, 16, '#0f1c30', .28)
+    c.paint(m, down(y, y + h, top, bottom))
+    c.rim(m, 7, .8, 0, .1)
+    c.rim(m, 7, .4, .1, .16, '#33435a', at=(0, 1))
+    return m
+
+
+@icon('places', 'network-server')
+def server(c):
+    """三层机架与网络节点。"""
+    rows = (121, 311, 501) if not c.small else (87, 437)
+    h = 160 if not c.small else 280
+    for y in rows:
+        slab(c, 140, y, 744, h, 48)
+        if not c.tiny:
+            c.paint(c.mask(box(218, y + h / 2 - 15, 300, c.line(30, 1), 15)), '#8393a9', .55)
+        c.paint(c.mask(disc(790, y + h / 2, 24 if not c.small else 48)), '#2fd07e')
+        if not c.small:
+            c.paint(c.mask(disc(716, y + h / 2, 24)), '#4aa8ff')
+    w = c.line(34, 1.1)
+    c.paint(c.mask(wire([(512, 671 if not c.small else 727), (512, 841)], w), wire([(180, 841), (844, 841)], w)), '#7f8fa6')
+    c.paint(c.mask(disc(512, 841, 62 if not c.small else 90)), down(779, 903, '#5fb6ff', '#1c6df0'))
+
+
+def screen(c, x, y, w, h):
+    """一台显示器，返回屏幕蒙版。"""
+    stand = c.mask(poly([(x + w * .42, y + h - 10), (x + w * .58, y + h - 10), (x + w * .61, y + h + w * .15), (x + w * .39, y + h + w * .15)], 6),
+                   box(x + w * .28, y + h + w * .13, w * .44, max(26, c.unit), 13))
+    c.drop(stand, 8, 10, '#0f1c30', .25)
+    c.paint(stand, down(y + h, y + h + w * .2, '#b9c4d2', '#e3e9f0'))
+    slab(c, x, y, w, h, 46, '#4b5566', '#262d39')
+    e = max(20, c.unit)
+    glass = c.mask(box(x + e, y + e, w - 2 * e, h - 2 * e, 30))
+    c.paint(glass, linear(x, y, x + w, y + h, '#7fd9ff', '#2f86f4', '#2349c8'))
+    return glass
+
+
+@icon('devices', 'computer', 'video-display', 'display')
+def computer(c):
+    g = screen(c, 96, 175, 832, 540)
+    if not c.small:
+        c.paint(g * c.mask(poly([(96, 145), (620, 145), (360, 785), (96, 785)])), '#ffffff', .13)
+
+
+@icon('places', 'network-workgroup', 'network-workspace')
+def workgroup(c):
+    if not c.small:
+        screen(c, 420, 150, 508, 330)
+    else:
+        screen(c, 330, 110, 620, 400)
+    screen(c, 96, 390, 560, 372) if not c.small else screen(c, 74, 360, 640, 420)
+
+
+@icon('devices', 'drive-harddisk', 'drive-harddisk-solidstate', 'drive-harddisk-system')
+def harddisk(c):
+    """内置磁盘。"""
+    t = c.snap(311)
+    lid = c.mask(poly([(226, t), (798, t), (912, 511), (112, 511)], [50, 50, 10, 10]))
+    c.drop(lid, 10, 14, '#0f1c30', .2)
+    c.paint(lid, down(311, 511, '#ffffff', '#dfe5ed'))
+    slab(c, 104, 477, 816, 236, 56, '#e9eef4', '#a9b5c6')
+    c.paint(c.mask(box(182, 583, 330, c.line(28, 1), 14)), '#6f8098', .6)
+    c.paint(c.mask(disc(824, 597, 26 if not c.small else 46)), '#2fd07e')
+
+
+@icon('devices', 'drive-harddisk-usb', 'drive-removable-media', 'drive-removable-media-usb')
+def external(c):
+    """移动磁盘。"""
+    t = c.snap(311)
+    lid = c.mask(poly([(226, t), (798, t), (912, 511), (112, 511)], [50, 50, 10, 10]))
+    c.drop(lid, 10, 14, '#0f1c30', .2)
+    c.paint(lid, down(311, 511, '#ffe0a8', '#ffc566'))
+    slab(c, 104, 477, 816, 236, 56, '#ffc863', '#f08c1c')
+    if not c.small:
+        # 通用的「推出」标记
+        c.paint(c.mask(poly([(230, 536), (302, 612), (158, 612)], 14), box(162, 632, 136, 26, 13)), '#ffffff', .95)
+    c.paint(c.mask(disc(824, 597, 26 if not c.small else 46)), '#ffffff')
+
+
+@icon('devices', 'media-flash', 'media-removable', 'drive-removable-media-flash')
+def flash(c):
+    """闪存盘。"""
+    plug = c.mask(box(392, 96, 240, 240, 26))
+    c.drop(plug, 10, 12, '#0f1c30', .25)
+    c.paint(plug, linear(392, 0, 632, 0, '#aab5c5', '#f4f7fa', '#aab5c5'))
+    if not c.small:
+        c.paint(c.mask(box(440, 160, 52, 60, 8), box(532, 160, 52, 60, 8)), '#5c6a7f')
+    m = c.mask(box(304, 300, 416, 628, 96))
+    c.drop(m, 12, 16, '#0f1c30', .28)
+    c.paint(m, down(300, 928, '#6bbcff', '#1b61e0'))
+    c.rim(m, 9, .6, .3, .1)
+    c.paint(c.mask(disc(512, 800, 34 if not c.small else 60)), '#d9f3ff')
+
+
+@icon('devices', 'media-optical', 'drive-optical', 'media-optical-dvd', 'media-optical-cd')
+def optical(c):
+    m = c.mask(disc(512, 512, 416), hole(disc(512, 512, 66)))
+    c.drop(m, 12, 16, '#0f1c30', .28)
+    c.paint(m, linear(150, 150, 874, 874, '#f7fafd', '#c4cfdd', '#eef3f8', '#b8c5d6'))
+    if not c.small:
+        for a0, a1, k in ((-70, -40, '#7fd4ff'), (-40, -12, '#b9a3ff'), (110, 140, '#8ff0d0'), (140, 168, '#ffd08a')):
+            seg = c.mask(ring(512, 512, 270, 250, a0, a1, cap=False)) * m
+            c.paint(c.blur(seg, 26) * m, k, .55)
+    c.paint(c.mask(ring(512, 512, 118, 104)), '#dfe7f0', .95)
+    c.rim(m, 9, .7, .4, .15)
+    c.paint(np.clip(m * (1 - c.blur(m, 5)) * 2, 0, 1), '#5f7088', .35)
+
+
+@icon('devices', 'phone', 'multimedia-player')
+def phone(c):
+    slab(c, 292, 96, 440, 832, 110, '#4b5566', '#20262f')
+    e = max(24, c.unit)
+    c.paint(c.mask(box(292 + e, 96 + e, 440 - 2 * e, 832 - 2 * e, 90)), linear(292, 96, 732, 928, '#8fe0ff', '#3f8cf6', '#5a3fd8'))
+    if not c.small:
+        c.paint(c.mask(disc(512, 164, 17)), '#141922', .85)
+        c.paint(c.mask(box(432, 868, 160, 14, 7)), '#ffffff', .9)
+
+
+@icon('devices', 'input-keyboard', 'preferences-desktop-keyboard')
+def keyboard(c):
+    slab(c, 64, 286, 896, 452, 78)
+    k, gap = (104, 24) if not c.small else (168, 56)
+    y = 340 if not c.small else 360
+    rows = 3 if not c.small else 2
+    cols = 6 if not c.small else 4
+    x0 = 512 - (cols * k + (cols - 1) * gap) / 2
+    h = 92 if not c.small else 126
+    ops = [box(x0 + i * (k + gap), c.snap(y + r * (h + gap)), k, h, 22) for r in range(rows - 1) for i in range(cols)]
+    last = c.snap(y + (rows - 1) * (h + gap))
+    ops += [box(x0, last, k, h, 22), box(x0 + k + gap, last, (cols - 2) * k + (cols - 3) * gap, h, 22), box(x0 + (cols - 1) * (k + gap), last, k, h, 22)]
+    m = c.mask(*ops)
+    c.drop(m, 4, 4, '#22324a', .3)
+    c.paint(m, down(y, last + h, '#66758c', '#3a4558'))
+
+
+@icon('devices', 'printer', 'printer-network')
+def printer(c):
+    back = c.mask(box(280, 110, 464, 380, 40))
+    c.drop(back, 8, 12, '#0f1c30', .22)
+    c.paint(back, down(110, 400, '#ffffff', '#e6ebf2'))
+    slab(c, 104, 376, 816, 330, 84, '#eef2f7', '#aebaca')
+    c.paint(c.mask(box(224, c.snap(590), 576, c.line(44, 1), 22)), '#4d5b70')
+    tray = c.mask(poly([(268, 612), (756, 612), (790, 890), (234, 890)], [0, 0, 36, 36]))
+    c.drop(tray, 10, 14, '#0f1c30', .26)
+    c.paint(tray, down(612, 890, '#dfe6ee', '#ffffff'))
+    if not c.small:
+        sheet_lines(c, 330, 690, (364, 364, 220), '#9aabc1', .7, 24, 56)
+    c.paint(c.mask(disc(816, 468, 26 if not c.small else 46)), '#2fd07e')
+
+# ── 文件类型 ────────────────────────────────────────────────────────────
+RED, GREEN, BLUE = ('#ff8375', '#e3303f'), ('#62de96', '#12a052'), ('#66b8ff', '#1b66e8')
+ORANGE, PURPLE, TEAL = ('#ffb964', '#f1601a'), ('#bba2ff', '#6b40de'), ('#62decb', '#0c9793')
+SLATE, YELLOW, PINK = ('#93a4bb', '#566782'), ('#ffd766', '#f0a00a'), ('#ffa3c8', '#e83a7b')
+
+
+def page(c, tone=SLATE, tag='', settle=0):
+    """白色纸张、右上折角与底部类型字。32 像素及以下不写字，图形相应下移居中。"""
+    x0, x1, y0, y1 = map(c.snap, (200, 824, 96, 928))
+    f = 176 if not c.small else c.unit * (3 if c.tiny else 5)
+    r = 52 if not c.small else 1.5 * c.unit
+    m = c.mask(poly([(x0, y0), (x1 - f, y0), (x1, y0 + f), (x1, y1), (x0, y1)], [r, r * .5, r * .5, r, r]))
+    if c.small:
+        c.drop(m, .4 * c.unit, .5 * c.unit, '#0f1c30', .30)
+    else:
+        c.drop(m, 12, 16, '#0f1c30', .24)
+        c.drop(m, 3, 3, '#0f1c30', .16)
+    c.paint(m, down(y0, y1, '#ffffff', '#eff3f8'))
+    edge = np.clip(m * (1 - c.blur(m, 4 if not c.small else .5 * c.unit)) * 2, 0, 1)
+    c.paint(edge, '#5b6d88', .30 if not c.small else .62)
+    fold = c.mask(poly([(x1 - f, y0), (x1, y0 + f), (x1 - f, y0 + f)], [r * .3, r * .3, r * .7]))
+    c.drop(fold, 6, 8, '#22324a', .26, dx=-4, within=m)
+    c.paint(fold, linear(x1 - f, y0 + f, x1 - f * .4, y0 + f * .4, '#ffffff', '#cbd5e2'))
+    if not c.small:
+        c.paint(np.clip(fold * (1 - c.blur(fold, 4)) * 2, 0, 1), '#5b6d88', .28)
+    if tag and c.px < 48:
+        c.shift = 0 if c.small else 64
+    elif not tag:
+        c.shift = 0 if c.small else settle
+    else:
+        size = 150
+        width = face('sans', 200, 700).getlength(tag) / 200
+        ink = down(740, 870, *tone) if tone is not SLATE else '#5d6e88'
+        c.paint(c.text(tag, 512, 806, min(size, 500 / width), 700), ink)
+    return m
+
+
+def draw_in(c, tone, *ops, y=(260, 690), a=1.0):
+    c.paint(c.mask(*ops), down(*y, *tone), a)
+
+
+def rows_of(c, rows, x=296, y=300, step=74, h=30):
+    """若干行文字的缩略。每段为 起点 宽度 颜色。"""
+    for i, row in enumerate(rows):
+        for dx, w, colour in row:
+            t = c.line(h, 1)
+            c.paint(c.mask(box(x + dx, c.snap(y + i * step), w, t, t / 2 if not c.small else 0)), colour)
+
+
+G, GG = '#a9b6c8', '#c9d2de'
+
+
+@icon('mimetypes', 'text-x-generic', large=True)
+def plain_text(c, tag=''):
+    page(c, SLATE, tag)
+    rows_of(c, [[(0, w, G)] for w in ((430, 430, 370, 430, 260) if not c.small else (430, 430, 300))], step=74 if not c.small else c.unit * (2.5 if c.small and not c.tiny else 2),
+            y=330 if not c.small else 460)
+
+
+@icon('mimetypes', 'text-plain')
+def text_txt(c):
+    plain_text(c, 'TXT')
+
+
+@icon('mimetypes', 'text-x-log')
+def text_log(c):
+    page(c, SLATE, 'LOG')
+    dots = ('#35c274', '#35c274', '#ff9d2b', '#ea4452', '#35c274') if not c.small else ('#35c274', '#ff9d2b', '#ea4452')
+    step = 80 if not c.small else c.unit * (3 if not c.tiny else 2)
+    for i, k in enumerate(dots):
+        y = 330 + i * step if not c.small else c.snap(470) + i * step
+        t = c.line(30, 1)
+        c.paint(c.mask(box(296, y, max(36, t), max(36, t), 18)), k)
+        c.paint(c.mask(box(372, y, (350, 290, 350, 250, 200)[i], t, t / 2 if not c.small else 0)), G)
+
+
+@icon('mimetypes', 'application-pdf', large=True)
+def pdf(c):
+    page(c, RED, 'PDF')
+    if c.small:
+        draw_in(c, RED, box(c.snap(290), c.snap(560), c.snap(734) - c.snap(290), c.snap(810) - c.snap(560), c.unit * .8), y=(560, 810))
+        c.paint(c.mask(box(c.snap(290) + c.unit * 1.5, c.snap(660), c.snap(734) - c.snap(290) - c.unit * 3, c.unit)), '#ffffff', .95)
+        rows_of(c, [[(0, 220, G)]], y=370)
+        return
+    m = c.mask(box(296, 316, 208, 196, 36))
+    c.paint(m, down(316, 512, *RED))
+    c.paint(m * c.mask(wire([(330, 470), (384, 408), (424, 444), (476, 374)], 26, 10)), '#ffffff', .95)
+    rows_of(c, [[(256, 176, G)], [(256, 176, G)], [(256, 120, G)], [(0, 432, G)], [(0, 300, G)]], y=326, step=78)
+
+
+def cells(c, tone, x0=284, y0=316, x1=740, y1=684, cols=3, lines=4, fill=()):
+    """带表头的网格。"""
+    if c.small:
+        x0, x1 = c.snap(x0), c.snap(x1)
+        y0, y1, cols, lines = c.snap(420), c.snap(800), 2 if c.tiny else 3, 3
+    w = c.line(20, 1)
+    r = 40 if not c.small else 0
+    outer = c.mask(box(x0, y0, x1 - x0, y1 - y0, r))
+    c.paint(outer, '#ffffff')
+    h = (y1 - y0) / lines
+    head = outer * c.mask(box(x0, y0, x1 - x0, c.snap(y0 + h) - y0))
+    for k, j, a in fill:
+        c.paint(outer * c.mask(box(x0 + k * (x1 - x0) / cols, y0 + j * h, (x1 - x0) / cols, h)), tone[0], a)
+    c.paint(head, down(y0, y1, *tone))
+    grid = [box(x0, c.snap(y0 + i * h) - w / 2 if not c.small else c.snap(y0 + i * h), x1 - x0, w) for i in range(1, lines)]
+    grid += [box(c.snap(x0 + i * (x1 - x0) / cols) - (w / 2 if not c.small else 0), y0, w, y1 - y0) for i in range(1, cols)]
+    c.paint(outer * np.maximum(c.mask(*grid), c.mask(frame(x0, y0, x1 - x0, y1 - y0, max(r, 1), w))), down(y0, y1, *tone))
+
+
+@icon('mimetypes', 'text-csv', large=True)
+def csv(c, tag='CSV'):
+    page(c, GREEN, tag)
+    cells(c, GREEN)
+
+
+@icon('mimetypes', 'text-tab-separated-values')
+def tsv(c):
+    csv(c, 'TSV')
+
+
+@icon('mimetypes', 'text-markdown', large=True)
+def markdown(c):
+    page(c, SLATE, 'MD')
+    w = c.line(46, 1.15)
+    k = 1 if not c.small else 1.15
+    y = 500 if not c.small else 560
+
+    def at(dx, dy):
+        return 512 + dx * k, y + dy * k
+    draw_in(c, ('#6d8bb8', '#33507f'), wire([at(-66, -150), at(-104, 150)], w), wire([at(104, -150), at(66, 150)], w),
+            wire([at(-160, -58), at(160, -58)], w), wire([at(-160, 58), at(160, 58)], w))
+
+
+@icon('mimetypes', 'text-x-bibtex')
+def bibtex(c):
+    page(c, PURPLE, 'BIB')
+    ops = []
+    y = 0 if not c.small else 70
+    for x in (330, 530):
+        ops += [disc(x + 78, 560 + y, 80), shape(f'M {x - 2} {560 + y} C {x - 2} {430 + y} {x + 40} {356 + y} {x + 138} {330 + y} L {x + 156} {386 + y} C {x + 104} {408 + y} {x + 80} {440 + y} {x + 78} {486 + y} L {x + 60} {560 + y} Z')]
+    draw_in(c, PURPLE, *ops, y=(330, 640))
+
+
+@icon('mimetypes', 'text-x-python', 'text-x-python3', large=True)
+def python(c):
+    """缩进结构。"""
+    page(c, BLUE, 'PY')
+    b, y = '#2f7de1', '#f5b81e'
+    if c.small:
+        rows_of(c, [[(0, 250, b)], [(130, 300, y)], [(130, 200, b)]], y=c.snap(440), step=c.unit * (2.5 if not c.tiny else 2))
+        return
+    rows_of(c, [[(0, 120, b), (146, 210, G)], [(86, 150, y), (262, 120, G)], [(86, 110, b), (222, 210, G)], [(172, 190, y)], [(86, 170, b), (282, 90, G)]], y=318, step=76)
+
+
+@icon('mimetypes', 'text-x-script', 'application-x-shellscript')
+def script(c):
+    page(c, SLATE, 'SH')
+    y0, y1 = (310, 680) if not c.small else (c.snap(420), c.snap(800))
+    m = c.mask(box(c.snap(272), y0, c.snap(752) - c.snap(272), y1 - y0, 62 if not c.small else c.unit))
+    c.paint(m, down(y0, y1, '#4a5160', '#1c2029'))
+    w = c.line(40, 1.1)
+    y = (y0 + y1) / 2
+    c.paint(c.mask(wire([(352, y - 78), (440, y), (352, y + 78)], w, 8)), '#ffffff')
+    c.paint(c.mask(box(500, y + 56, 150, w, w / 2)), '#4fe08e')
+
+
+def braces(w, k=1, y=492, x=512):
+    left = [(-60, -180), (-108, -180), (-122, -150), (-122, -40), (-164, 0), (-122, 40), (-122, 150), (-108, 180), (-60, 180)]
+    ops = []
+    for s in (1, -1):
+        ops.append(wire([(x + s * px * k, y + py * k) for px, py in left], w, 34 * k))
+    return ops
+
+
+@icon('mimetypes', 'application-json')
+def json_file(c):
+    page(c, ORANGE, 'JSON')
+    ops = braces(c.line(42, 1.1), 1 if not c.small else 1.05, 500 if not c.small else 580)
+    if not c.small:
+        ops += [disc(512, 446, 28), disc(512, 554, 28)]
+    draw_in(c, ORANGE, *ops, y=(310, 690))
+
+
+def codefile(names, tag, tone, glyph='tag'):
+    @icon('mimetypes', *names)
+    def one(c):
+        page(c, tone, tag)
+        w = c.line(44, 1.1)
+        y, k = (500, 1) if not c.small else (590, 1.02)
+        if glyph == 'brace':
+            draw_in(c, tone, *braces(w, k, y), y=(310, 690))
+            return
+        ops = [wire([(512 - 84 * k, y - 112 * k), (512 - 196 * k, y), (512 - 84 * k, y + 112 * k)], w, 10),
+               wire([(512 + 84 * k, y - 112 * k), (512 + 196 * k, y), (512 + 84 * k, y + 112 * k)], w, 10)]
+        if glyph == 'tag' and not c.tiny:
+            ops.append(wire([(540, y - 142), (484, y + 142)], w))
+        elif glyph == 'dot' and not c.tiny:
+            ops += [disc(512, y, 30)]
+        draw_in(c, tone, *ops, y=(350, 650))
+    return one
+
+
+codefile(('text-html',), 'HTML', ORANGE)
+codefile(('application-xml', 'text-xml'), 'XML', TEAL)
+codefile(('text-css',), 'CSS', PURPLE, 'brace')
+codefile(('text-javascript', 'application-javascript'), 'JS', YELLOW, 'dot')
+codefile(('text-x-csrc',), 'C', BLUE, 'dot')
+codefile(('text-x-c++src',), 'C++', BLUE, 'dot')
+codefile(('text-x-chdr', 'text-x-c++hdr'), 'H', PURPLE, 'dot')
+codefile(('text-x-java',), 'JAVA', RED, 'dot')
+codefile(('text-x-go',), 'GO', TEAL, 'dot')
+codefile(('text-rust',), 'RS', ORANGE, 'dot')
+codefile(('text-x-matlab', 'text-x-objcsrc'), 'M', ORANGE, 'dot')
+codefile(('text-julia',), 'JL', PURPLE, 'dot')
+codefile(('text-x-fortran',), 'F90', PURPLE, 'dot')
+
+
+@icon('mimetypes', 'application-yaml')
+def yaml(c):
+    settings_file(c, 'YAML', RED)
+
+
+@icon('mimetypes', 'application-toml')
+def toml(c):
+    settings_file(c, 'TOML', SLATE)
+
+
+def settings_file(c, tag, tone):
+    page(c, tone, tag)
+    k = tone[1]
+    if c.small:
+        rows_of(c, [[(0, 160, k), (240, 190, G)], [(0, 160, k), (240, 190, G)], [(0, 160, k), (240, 120, G)]], y=c.snap(440), step=c.unit * (2.5 if not c.tiny else 2))
+        return
+    rows_of(c, [[(0, 140, k), (176, 250, G)], [(60, 110, k), (206, 180, G)], [(60, 150, k), (246, 180, G)], [(0, 170, k), (206, 220, G)], [(60, 120, k), (216, 130, G)]], y=318, step=76)
+
+
+@icon('mimetypes', 'text-x-tex', large=True)
+def tex(c):
+    """求和号。"""
+    page(c, TEAL, 'TEX')
+    y = 498 if not c.small else 580
+    draw_in(c, TEAL, wire([(634, y - 120), (634, y - 172), (396, y - 172), (534, y), (396, y + 172), (634, y + 172), (634, y + 120)], c.line(50, 1.15), 12), y=(320, 680))
+
+
+@icon('mimetypes', 'application-x-ipynb+json')
+def notebook(c):
+    page(c, ORANGE, 'IPYNB')
+    rows = ((318, 132), (486, 176)) if not c.small else ((c.snap(420), 150), (c.snap(640), 150))
+    for i, (y, h) in enumerate(rows):
+        c.paint(c.mask(box(372, y, 368, h, 34)), '#e7edf4')
+        t = c.line(28, 1)
+        c.paint(c.mask(box(284, y, t, h, t / 2)), down(y, y + h, *ORANGE))
+        if not c.small:
+            rows_of(c, [[(0, 220, '#2f7de1' if j == 0 else G)] for j in range(1 + i)], x=408, y=y + h / 2 - 14 - 26 * i, step=54, h=26)
+
+
+@icon('mimetypes', 'image-x-generic', large=True)
+def picture(c):
+    """相片：白边与一幅小景。"""
+    x0, x1, y0, y1 = (c.snap(v) for v in (110, 914, 180, 844))
+    m = c.mask(box(x0, y0, x1 - x0, y1 - y0, 60 if not c.small else 1.4 * c.unit))
+    if c.small:
+        c.drop(m, .4 * c.unit, .5 * c.unit, '#0f1c30', .34)
+    else:
+        c.drop(m, 12, 16, '#0f1c30', .26)
+        c.drop(m, 3, 3, '#0f1c30', .16)
+    c.paint(m, down(y0, y1, '#ffffff', '#eff3f8'))
+    c.paint(np.clip(m * (1 - c.blur(m, 4 if not c.small else .5 * c.unit)) * 2, 0, 1), '#5b6d88', .30 if not c.small else .6)
+    e = 42 if not c.small else c.unit
+    p = c.mask(box(x0 + e, y0 + e, x1 - x0 - 2 * e, y1 - y0 - 2 * e, 28 if not c.small else 0))
+    c.paint(p, down(y0, y1, '#6cc6ff', '#d3f1ff'))
+    c.paint(p * c.mask(disc(706, 358, 62 if not c.small else 90)), down(300, 420, '#fff2a8', '#ffc53d'))
+    c.paint(p * c.mask(shape('M 100 640 C 230 560 300 440 392 440 C 500 440 560 620 700 620 C 790 620 850 580 940 540 L 940 900 L 100 900 Z')), down(440, 800, '#58cbe0', '#2391c8'))
+    f = p * c.mask(shape('M 100 780 C 260 760 400 600 560 600 C 700 600 800 700 940 720 L 940 900 L 100 900 Z'))
+    c.drop(f, -3, 10, '#063a3a', .22, within=p)
+    c.paint(f, down(600, 844, '#53dfa0', '#129a70'))
+
+
+@icon('mimetypes', 'image-svg+xml')
+def vector(c):
+    page(c, ORANGE, 'SVG')
+    dy = 0 if not c.small else 70
+    draw_in(c, ORANGE, stroke(f'M 320 {620 + dy} C 320 {400 + dy} 704 {600 + dy} 704 {370 + dy}', c.line(42, 1.1)), y=(340, 660))
+    s = 40 if not c.small else c.unit
+    for x, y in ((320, 620 + dy), (704, 370 + dy)):
+        c.paint(c.mask(box(x - s, y - s, 2 * s, 2 * s, s * .4)), '#ffffff')
+        c.paint(c.mask(frame(x - s, y - s, 2 * s, 2 * s, s * .4, c.line(20, 1))), ORANGE[1])
+
+
+@icon('mimetypes', 'audio-x-generic', large=True)
+def audio(c):
+    page(c, PINK)
+    dy = 30 if not c.small else 50
+    w = c.line(44, 1.1)
+    draw_in(c, PINK, disc(404, 690 + dy, 72, 58), disc(622, 640 + dy, 72, 58), wire([(452, 686 + dy), (452, 372 + dy), (670, 318 + dy), (670, 632 + dy)], w, 20),
+            poly([(452, 360 + dy), (670, 306 + dy), (670, 400 + dy), (452, 454 + dy)]), y=(320, 780))
+
+
+@icon('mimetypes', 'video-x-generic', large=True)
+def video(c):
+    page(c, PURPLE)
+    y0, y1 = (380, 730) if not c.small else (c.snap(420), c.snap(800))
+    x0, x1 = c.snap(272), c.snap(752)
+    c.paint(c.mask(box(x0, y0, x1 - x0, y1 - y0, 60 if not c.small else c.unit)), linear(x0, y0, x1, y1, '#8f7bff', '#4a2fd0'))
+    y = (y0 + y1) / 2
+    c.paint(c.mask(poly([(456, y - 84), (608, y), (456, y + 84)], 26 if not c.small else 6)), '#ffffff')
+
+
+def zipped(names, tag, large=False):
+    @icon('mimetypes', *names, large=large)
+    def one(c):
+        """拉链从纸张中缝穿过。"""
+        m = page(c, SLATE, tag)
+        c.shift = 0
+        if c.small:
+            x, y, n = c.snap(512) - c.unit, c.snap(96) + c.unit, 5 if c.tiny else 8
+            c.paint(m * c.mask(*(box(x + (i % 2) * c.unit, y + i * c.unit, c.unit, c.unit) for i in range(n))), '#5b6b84')
+            c.paint(c.mask(box(x - c.unit * .5, y + n * c.unit, 3 * c.unit, c.unit * (3 if c.tiny else 4), c.unit * .8)), '#4f5f78')
+            return
+        n = 8 if tag else 10
+        ops = [box(454 if i % 2 else 512, 118 + i * 50, 58, 36, 10) for i in range(n)]
+        c.paint(m * c.mask(*ops), down(100, 640, '#8c9ab0', '#5b6b84'))
+        y = 118 + n * 50
+        c.glass(c.mask(box(446, y, 132, 150, 46), hole(box(484, y + 62, 56, 60, 22))), '#a7b4c8', '#5b6b84', shadow=.2, rim=.4)
+    return one
+
+
+zipped(('package-x-generic',), '', True)
+zipped(('application-zip',), 'ZIP')
+zipped(('application-x-tar', 'application-x-compressed-tar', 'application-x-xz-compressed-tar'), 'TAR')
+zipped(('application-x-7z-compressed',), '7Z')
+zipped(('application-vnd.debian.binary-package',), 'DEB')
+
+
+def docs(names, tag='', large=False):
+    @icon('mimetypes', *names, large=large)
+    def one(c):
+        page(c, BLUE, tag, 40)
+        if c.small:
+            rows_of(c, [[(0, 430, BLUE[1])], [(0, 430, G)], [(0, 300, G)]], y=c.snap(440), step=c.unit * (2.5 if not c.tiny else 2))
+            return
+        c.paint(c.mask(box(296, 312, 260, 48, 24)), linear(296, 0, 556, 0, *BLUE))
+        rows_of(c, [[(0, 432, G)], [(0, 432, G)], [(0, 200, G)], [(0, 200, G)]], y=404, step=74)
+        m = c.mask(box(540, 548, 188, 136, 28))
+        c.paint(m, down(548, 684, '#bfe0ff', '#6fb4fa'))
+        c.paint(m * c.mask(poly([(540, 690), (614, 606), (668, 656), (700, 630), (740, 690)], 10)), '#ffffff', .85)
+    return one
+
+
+def sheets(names, tag='', large=False):
+    @icon('mimetypes', *names, large=large)
+    def one(c):
+        page(c, GREEN, tag, 60)
+        cells(c, GREEN, y0=316, cols=3, lines=4, fill=((1, 1, .28), (1, 2, .28), (1, 3, .28)))
+    return one
+
+
+def slides(names, tag='', large=False):
+    @icon('mimetypes', *names, large=large)
+    def one(c):
+        page(c, ORANGE, tag, 60)
+        y0, y1 = (330, 670) if not c.small else (c.snap(430), c.snap(800))
+        x0, x1 = c.snap(272), c.snap(752)
+        c.paint(c.mask(box(x0, y0, x1 - x0, y1 - y0, 50 if not c.small else c.unit)), linear(x0, y0, x1, y1, *ORANGE))
+        y, r = (y0 + y1) / 2, 92 if not c.small else 110
+        x = 400 if not c.small else 512
+        c.paint(c.mask(ring(x, y, r / 2, r, 0, 270, cap=False)), '#ffffff')
+        c.paint(c.mask(ring(x + 12, y - 12, r / 2, r, 272, 358, cap=False)), '#ffffff', .6)
+        if not c.small:
+            rows_of(c, [[(0, 170, '#ffffff')], [(0, 170, '#ffffffb0')], [(0, 110, '#ffffffb0')]], x=536, y=430, step=62, h=26)
+    return one
+
+
+def drawings(names, tag='', large=False):
+    @icon('mimetypes', *names, large=large)
+    def one(c):
+        page(c, YELLOW, tag, 56)
+        dy = 0 if not c.small else 90
+        c.paint(c.mask(box(476, 470 + dy, 220, 200, 40)), down(470, 670 + dy, *BLUE), .9)
+        c.paint(c.mask(disc(412, 440 + dy, 124)), down(316 + dy, 564 + dy, *YELLOW), .94)
+    return one
+
+
+docs(('application-vnd.openxmlformats-officedocument.wordprocessingml.document',), 'DOCX')
+docs(('x-office-document',), '', True)
+docs(('application-msword',), 'DOC')
+docs(('application-vnd.oasis.opendocument.text',), 'ODT')
+docs(('application-rtf',), 'RTF')
+sheets(('x-office-spreadsheet',), '', True)
+sheets(('application-vnd.openxmlformats-officedocument.spreadsheetml.sheet',), 'XLSX')
+sheets(('application-vnd.ms-excel',), 'XLS')
+sheets(('application-vnd.oasis.opendocument.spreadsheet',), 'ODS')
+slides(('x-office-presentation',), '', True)
+slides(('application-vnd.openxmlformats-officedocument.presentationml.presentation',), 'PPTX')
+slides(('application-vnd.ms-powerpoint',), 'PPT')
+slides(('application-vnd.oasis.opendocument.presentation',), 'ODP')
+drawings(('x-office-drawing',), '', True)
+drawings(('application-vnd.oasis.opendocument.graphics',), 'ODG')
+
+
+@icon('mimetypes', 'font-x-generic')
+def font_file(c):
+    page(c, PURPLE)
+    c.paint(c.text('永', 512, 560 if not c.small else 590, 400 if not c.small else 440, 700, 'han'), down(360, 760, *PURPLE))
+
+
+@icon('mimetypes', 'application-epub+zip')
+def ebook(c):
+    page(c, TEAL, 'EPUB')
+    y0, y1 = (320, 690) if not c.small else (c.snap(420), c.snap(810))
+    m = c.mask(box(354, y0, 316, y1 - y0, (24, 52, 52, 24)))
+    c.paint(m, down(y0, y1, *TEAL))
+    c.paint(m * c.mask(box(354, y0, max(44, c.unit), y1 - y0)), '#04524f', .4)
+    if not c.small:
+        c.paint(c.mask(box(446, y0 + 92, 160, 26, 13), box(446, y0 + 146, 110, 26, 13)), '#ffffff', .92)
+
+
+@icon('mimetypes', 'application-vnd.efi.iso', 'application-x-cd-image')
+def disc_image(c):
+    page(c, SLATE, 'ISO')
+    y, r = (504, 180) if not c.small else (570, 210)
+    m = c.mask(disc(512, y, r), hole(disc(512, y, 34 if not c.small else 60)))
+    c.paint(m, linear(340, y - r, 690, y + r, '#c3cedd', '#f4f7fb', '#9fb0c6'))
+    c.paint(np.clip(m * (1 - c.blur(m, 5 if not c.small else .4 * c.unit)) * 2, 0, 1), '#5b6d88', .5)
+    if not c.small:
+        c.paint(c.mask(ring(512, y, 66, 44)), '#ffffff', .8)
+
+
+@icon('mimetypes', 'application-x-hdf', 'application-x-netcdf')
+def layers(c):
+    """分层数据。"""
+    page(c, TEAL, 'DATA')
+    for y, a in ((600, .55), (500, .78), (400, 1)) if not c.small else ((690, .7), (520, 1)):
+        m = c.mask(poly([(512, y - 100), (712, y), (512, y + 100), (312, y)], 26))
+        if not c.small:
+            c.drop(m, 8, 8, '#04524f', .25)
+        c.paint(m, down(y - 100, y + 100, '#ffffff', '#ffffff'))
+        c.paint(m, down(y - 100, y + 100, *TEAL), a)
+
+
+@icon('mimetypes', 'application-fits')
+def fits(c):
+    """星场。"""
+    page(c, SLATE, 'FITS')
+    y0, y1 = (310, 690) if not c.small else (c.snap(420), c.snap(800))
+    x0, x1 = c.snap(272), c.snap(752)
+    m = c.mask(box(x0, y0, x1 - x0, y1 - y0, 48 if not c.small else c.unit))
+    c.paint(m, linear(x0, y0, x1, y1, '#4338b8', '#15123f'))
+    big = c.mask(star(430, (y0 + y1) / 2, 118, 34, 4, 14))
+    c.paint(big, '#fff3c4')
+    if not c.small:
+        c.paint(c.mask(disc(620, 398, 17), disc(668, 520, 11), disc(590, 612, 14), disc(330, 380, 11)), '#ffffff', .92)
+
+
+@icon('mimetypes', 'application-vnd.sqlite3', 'application-sql')
+def database(c):
+    page(c, BLUE, 'SQL')
+    dy = 0 if not c.small else 70
+    for y, a in ((556, .72), (452, .86), (348, 1)) if not c.small else ((620, .8), (440, 1)):
+        y += dy
+        h = 74 if not c.small else 140
+        m = np.maximum(c.mask(box(342, y, 340, h)), np.maximum(c.mask(disc(512, y, 170, 50)), c.mask(disc(512, y + h, 170, 50))))
+        c.paint(m, down(y - 50, y + h + 50, *BLUE))
+        c.paint(c.mask(disc(512, y, 170, 50)), '#a9d5ff')
+
+
+@icon('mimetypes', 'application-octet-stream', 'application-x-generic', large=True)
+def raw_data(c):
+    """通用数据：一片点阵。"""
+    page(c, SLATE)
+    n, step, r = (5, 92, 27) if not c.small else (3 if c.tiny else 4, 2 * c.unit, c.unit / 2)
+    x0, y0 = 512 - (n - 1) * step / 2, 566 - (n - 1) * step / 2
+    if c.small:
+        x0, y0 = c.snap(x0 - r) + r, c.snap(610 - (n - 1) * step / 2) + r
+    pattern = (1, 0, 1, 1, 0, 0, 1, 1, 0, 1, 1, 1, 0, 1, 0, 0, 1, 0, 1, 1, 1, 0, 1, 0, 1)
+    for on in (0, 1):
+        ops = [box(x0 + i % n * step - r, y0 + i // n * step - r, 2 * r, 2 * r, r * .7 if not c.small else 0) for i in range(n * n) if pattern[(i * 7) % 25] == on]
+        c.paint(c.mask(*ops), '#7d8fa9' if on else '#c3cedb')
+
+
+@icon('mimetypes', 'unknown')
+def unknown(c):
+    """未知类型：纸上只有一个圆角问号。"""
+    page(c, SLATE)
+    y = 0 if not c.small else 20
+    w = c.line(58, 1.2)
+    c.paint(c.mask(stroke(f'M 408 {436 + y} C 408 {300 + y} 620 {300 + y} 620 {440 + y} C 620 {530 + y} 512 {520 + y} 512 {620 + y}', w), disc(512, 742 + y, w * .62)), down(330, 780, '#aab7c9', '#7a8ba4'))
+
+
+@icon('mimetypes', 'application-x-executable', 'application-x-sharedlib', large=True)
+def executable(c):
+    """通用程序：中性底板上的一枚立方体。"""
+    c.tile('#eef2f7', '#b3bfcf', .6)
+    k, y = 236 if not c.small else 270, 512
+    h = k * .5
+    top = c.mask(poly([(512, y - k), (512 + k * .87, y - h), (512, y), (512 - k * .87, y - h)], 10))
+    left = c.mask(poly([(512 - k * .87, y - h), (512, y), (512, y + k), (512 - k * .87, y + h)], 10))
+    right = c.mask(poly([(512 + k * .87, y - h), (512, y), (512, y + k), (512 + k * .87, y + h)], 10))
+    whole = np.clip(top + left + right, 0, 1)
+    c.drop(whole, 14, 18, '#1b2a42', .32, within=c.base)
+    c.paint(whole, '#5f738f')
+    c.paint(top, down(y - k, y, '#a9d6ff', '#6fb4ff'))
+    c.paint(left, down(y - h, y + k, '#3f8df5', '#1f62dc'))
+    c.paint(right, down(y - h, y + k, '#2a6fe4', '#1648b4'))
+
+
+@icon('mimetypes', 'text-calendar')
+def calendar_file(c):
+    page(c, RED, 'ICS')
+    y0, y1 = (320, 690) if not c.small else (c.snap(420), c.snap(800))
+    x0, x1 = c.snap(300), c.snap(724)
+    m = c.mask(box(x0, y0, x1 - x0, y1 - y0, 48 if not c.small else c.unit * .6))
+    c.paint(m, '#dfe6ee')
+    c.paint(m * c.mask(box(x0, y0, x1 - x0, 104 if not c.small else c.unit * 2)), down(y0, y0 + 104, *RED))
+    if not c.small:
+        c.paint(c.mask(*(box(x, y, 56, 50, 16) for y in (464, 560) for x in (350, 440, 530, 620))), '#8fa0b6')
+
+
+@icon('mimetypes', 'text-vcard')
+def contact(c):
+    page(c, BLUE, 'VCF')
+    dy = 0 if not c.small else 70
+    draw_in(c, BLUE, disc(512, 404 + dy, 92), shape(f'M 332 {690 + dy} C 332 {570 + dy} 410 {520 + dy} 512 {520 + dy} C 614 {520 + dy} 692 {570 + dy} 692 {690 + dy} Z'), y=(310, 700))
+
+
+@icon('mimetypes', 'message-rfc822')
+def mail(c):
+    """信封。"""
+    x0, x1, y0, y1 = (c.snap(v) for v in (104, 920, 236, 812))
+    m = c.mask(box(x0, y0, x1 - x0, y1 - y0, 72 if not c.small else 1.6 * c.unit))
+    c.drop(m, 12 if not c.small else .4 * c.unit, 16 if not c.small else .5 * c.unit, '#0f1c30', .28)
+    c.paint(m, down(y0, y1, '#7cc4ff', '#2b78ee'))
+    flap = m * c.mask(shape(f'M {x0} {y0} L {x1} {y0} L {x1} {y0 + 40} L 572 {y0 + 330} C 536 {y0 + 358} 488 {y0 + 358} 452 {y0 + 330} L {x0} {y0 + 40} Z'))
+    c.drop(flap, 8, 12, '#0a2f6e', .34, within=m)
+    c.paint(flap, down(y0, y0 + 360, '#b4e0ff', '#5aaeff'))
+    c.rim(flap, 8, .2, .8, .1)
+    c.rim(m, 8, .7, .2, .12)
+
+
+# ── 输出 ────────────────────────────────────────────────────────────────
+def render(job):
+    index, folder, sizes = job
+    context, names, draw, large = ICONS[index]
+    made = []
+    for px in sizes:
+        if px == 512 and not large:
+            continue
+        c = Canvas(px)
+        draw(c)
+        data = io.BytesIO()
+        c.finish().save(data, 'PNG', optimize=True)
+        for name in names:
+            theme = 'Regulus-base' if name in SHADOWED else 'Regulus'
+            file = folder / theme / str(px) / context / (name + '.png')
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(data.getvalue())
+            made.append(str(file))
+    return made
+
+
+# 部分应用把 PDF、Markdown 的首选图标名写成 x-office-document。把它放进隐藏的父主题，
+# 查找时先命中各自的专用图标，再回落到通用文稿。
+SHADOWED = {'x-office-document'}
+
+
+def themes(folder):
+    for theme, title, parent in (('Regulus', 'Regulus', 'Regulus-base,Yaru,Adwaita,hicolor'),
+                                 ('Regulus-base', 'Regulus 基础', 'Yaru,Adwaita,hicolor')):
+        groups = []
+        for px in SIZES:
+            for context in CONTEXT:
+                if (folder / theme / str(px) / context).is_dir():
+                    # 相邻两档之间由较大的一档缩小，避免放大。
+                    order = list(SIZES)
+                    lower = order[order.index(px) - 1] + 1 if px != 16 else 8
+                    groups.append((f'{px}/{context}', CONTEXT[context], px, lower, px if px != order[-1] else 1024))
+        text = f'[Icon Theme]\nName={title}\nComment=Regulus 原创图标\nInherits={parent}\nExample=folder\n'
+        if theme != 'Regulus':
+            text += 'Hidden=true\n'
+        vector = ['symbolic'] if theme == 'Regulus' else []
+        text += 'Directories=' + ','.join([g[0] for g in groups] + vector) + '\n'
+        for path, context, px, lo, hi in groups:
+            text += f'\n[{path}]\nContext={context}\nSize={px}\nMinSize={lo}\nMaxSize={hi}\nType=Scalable\n'
+        for path in vector:                    # 由 look/symbols/build 写入，名称均以 -symbolic 结尾
+            text += f'\n[{path}]\nContext=Actions\nSize=16\nMinSize=8\nMaxSize=512\nType=Scalable\n'
+        (folder / theme).mkdir(parents=True, exist_ok=True)
+        (folder / theme / 'index.theme').write_text(text)
+
+
+# 第三方应用保留原图标，由外壳放到统一底板上。scale 是图标边长占底板的比例，按各图标的
+# 实测可见边界折算到相近的视觉重量，以不透明像素的外接矩形为准。
+BRANDS = {
+    'google-chrome': (.78, False, False), 'vscode': (.82, False, False), 'com.visualstudio.code': (.82, False, False),
+    'obsidian': (1.0, True, True), 'zotero': (.76, False, False), '/usr/lib/zotero/icons/icon128.png': (.76, False, False),
+    'antigravity': (.76, False, False), 'firefox': (.89, False, False), 'mpv': (.89, False, False),
+    'org.flameshot.Flameshot': (.78, False, False), 'clash-verge': (.78, False, False), 'btop': (.70, False, True),
+    'fcitx': (.85, False, False), 'ibus-setup': (.76, False, False), 'timeshift': (.87, False, False),
+    'gvim': (.79, False, False), 'orca': (.79, False, False), 'com.mattjakeman.ExtensionManager': (.81, False, False),
+    'org.gnome.Shell.Extensions.GSConnect': (.77, False, False),
+}
+# 可见长边占画布的比例
+INSET = {'apps': round(824 / 1024, 4), 'places': round(872 / 1024, 4), 'mimetypes': round(832 / 1024, 4)}
+
+
+def manifest(folder):
+    art = {}
+    for context, names, _, _ in ICONS:
+        for name in names:
+            art[name] = f'{context}/{name}'
+    # 该名称的文件在隐藏父主题里，外壳直接取同一图形的文稿图标。
+    art['x-office-document'] = 'mimetypes/application-vnd.openxmlformats-officedocument.wordprocessingml.document'
+    data = {'sizes': [px for px in SIZES if px != 512], 'inset': INSET, 'tile': TILE, 'art': dict(sorted(art.items())),
+            'brands': {k: {'scale': v[0], 'plain': v[1], 'dark': v[2]} for k, v in BRANDS.items()},
+            'default': {'scale': .76, 'plain': False, 'dark': False}}
+    (folder / 'Regulus/manifest.json').write_text(json.dumps(data, ensure_ascii=False, indent=1) + '\n')
+
+
+def main(args):
+    folder = Path(args[0]) if args else ROOT / 'share/icons'
+    only = set(args[1:])
+    sizes = [s for s in SIZES if s < 256]
+    chosen = [i for i, item in enumerate(ICONS) if not only or only & set(item[1])]
+    # 最费时的大图先排，几个进程同时收尾。
+    jobs = [(i, folder, [512]) for i in chosen if ICONS[i][3]] + [(i, folder, [256]) for i in chosen] + [(i, folder, sizes) for i in chosen]
+    with ProcessPoolExecutor(6) as pool:
+        made = {f for files in pool.map(render, jobs) for f in files}
+    if not only:
+        # 只清理本工具管理的尺寸目录，symbolic 由其他来源维护。
+        for theme in ('Regulus', 'Regulus-base'):
+            for px in SIZES:
+                for old in (folder / theme / str(px)).rglob('*.png'):
+                    if str(old) not in made:
+                        old.unlink()
+    themes(folder)
+    manifest(folder)
+    print(f'已生成 {len(chosen)} 组图形，{len(made)} 个文件')
+
+
+if __name__ == '__main__':
+    main(sys.argv[1:])

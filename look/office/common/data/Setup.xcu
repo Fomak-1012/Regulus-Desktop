@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<oor:component-data xmlns:oor="http://openoffice.org/2001/registry" xmlns:xs="http://www.w3.org/2001/XMLSchema" oor:name="Setup" oor:package="org.openoffice">
+  <node oor:name="Office">
+    <node oor:name="Factories">
+      <node oor:name="com.sun.star.text.TextDocument">
+        <prop oor:name="ooSetupFactoryWindowAttributes"><value>120,70,1080,740;1;,,,;</value></prop>
+      </node>
+      <node oor:name="com.sun.star.sheet.SpreadsheetDocument">
+        <prop oor:name="ooSetupFactoryWindowAttributes"><value>120,70,1160,740;1;,,,;</value></prop>
+      </node>
+      <node oor:name="com.sun.star.presentation.PresentationDocument">
+        <prop oor:name="ooSetupFactoryWindowAttributes"><value>120,70,1160,740;1;,,,;</value></prop>
+      </node>
+      <node oor:name="com.sun.star.drawing.DrawingDocument">
+        <prop oor:name="ooSetupFactoryWindowAttributes"><value>120,70,1160,740;1;,,,;</value></prop>
+      </node>
+    </node>
+  </node>
+</oor:component-data>

@@ -1,0 +1,144 @@
+#!/usr/bin/python3
+"""开启玻璃与降低透明度的性能对照。两组先后运行，避免互相抢占；动作完全相同，只改外观设置。
+
+帧时间来自合成器内的计时插件：CPU 为合成一帧的主线程时间，GPU 为显卡时间查询。
+虚拟输出没有垂直同步，由插件按 60 Hz 节拍放行。间隔是相邻两帧开始合成的时间差，不代表屏幕实际显示时刻。隔离会话与正在使用的桌面共用核显。
+"""
+import json
+import os
+from pathlib import Path
+import statistics
+import sys
+import time
+
+sys.dont_write_bytecode = True
+sys.path[:0] = [str(Path(__file__).resolve().parent)]
+from common import BASE, find, hypr, keys, main, outside, shell, start, until
+
+SCREEN = 'RG'
+NAMES = {'glass': '玻璃', 'solid': '降低透明度'}
+STEPS = {'rest': '空桌面静置 6 秒', 'idle': '两个应用静置 6 秒', 'drag': '拖动窗口', 'panel': '控制中心开合', 'overview': '概览进出', 'space': '切换桌面', 'scroll': '滚动文稿'}
+
+
+def processes(shell_pid):
+    """只从本次启动的合成器和外壳查找子进程，不扫描宿主进程或读取环境。"""
+    def child(parent, name):
+        for tasks in (parent / 'task').glob('*/children'):
+            for pid in tasks.read_text().split():
+                proc = Path('/proc') / pid
+                if (proc / 'comm').read_text().strip() == name:
+                    return proc
+
+    compositor = Path('/proc') / os.environ['REGULUS_LAB_PID']
+    if os.environ.get('REGULUS_TRACE'):  # 调试时 tools/lab 直接启动的是 gdb
+        compositor = until(lambda: child(compositor, 'Hyprland'), '未找到调试中的合成器')
+    desktop = Path('/proc') / str(shell_pid)
+    bridge = until(lambda: child(desktop, 'bridge.py'), '未找到外壳启动的桥接进程')
+    return {'compositor': compositor, 'shell': desktop, 'bridge': bridge}
+
+
+def spent(group):
+    ticks = {}
+    for key, proc in group.items():
+        part = (proc / 'stat').read_text().rpartition(')')[2].split()
+        ticks[key] = (int(part[11]) + int(part[12])) / os.sysconf('SC_CLK_TCK')
+    return ticks
+
+
+def memory(group):
+    size = {}
+    for key, proc in group.items():
+        size[key] = round(int(next(l for l in (proc / 'smaps_rollup').read_text().splitlines() if l.startswith('Pss:')).split()[1]) / 1024)
+    return size
+
+
+def measure(group, name, act):
+    file = Path.home() / f'{name}.frames'
+    assert hypr('dispatch', 'regulus:meter', f'start {SCREEN}') == 'ok'
+    cpu, begun = spent(group), time.monotonic()
+    act()
+    wall, after = time.monotonic() - begun, spent(group)
+    hypr('dispatch', 'regulus:meter', str(file))
+    rows = [tuple(map(float, line.split())) for line in file.read_text().splitlines()]
+    pick = lambda values, part: round(sorted(values)[min(len(values) - 1, int(part * len(values)))], 2) if values else None
+    gaps = [b[0] - a[0] for a, b in zip(rows, rows[1:]) if b[0] - a[0] < 100]     # 更长的间隔是动作之间的停顿
+    return {'frames': len(rows), 'seconds': round(wall, 1), 'gap': [pick(gaps, .5), pick(gaps, .95)], 'late': sum(g > 25 for g in gaps),
+            'cpu': [pick([r[1] / 1000 for r in rows], .5), pick([r[1] / 1000 for r in rows], .95)],
+            'gpu': [pick([r[2] / 1000 for r in rows], .5), pick([r[2] / 1000 for r in rows], .95)],
+            'load': {k: round((after[k] - cpu[k]) / wall * 100, 1) for k in group}}
+
+
+def scene(opaque):
+    desktop = shell({'dock': 'pin', 'top': 'pin', 'theme': 'light', 'opaque': opaque})
+    assert hypr('plugin', 'load', BASE / '.build/compositor/regulus-meter.so') == 'ok', '计时插件未能装载'
+    keys('m 1100 700')
+    time.sleep(2)
+    group = processes(desktop.pid)
+    result = {'rest': measure(group, 'rest', lambda: time.sleep(6))}
+    note = Path.home() / '文稿.txt'
+    note.write_text(('试验  0123456789   中文文档与等宽字符   Example 26\n' * 8 + '\n') * 120)
+    start('gnome-text-editor', '--standalone', note)
+    until(lambda: find('org.gnome.TextEditor'), '文稿没有打开')
+    start('ghostty', '--class=org.regulus.Terminal', '--gtk-single-instance=false', '--config-default-files=false', '-e', 'sleep', '120')
+    until(lambda: find('org.regulus.Terminal'), '终端没有打开')
+    a, b = ('address:' + find(n)['address'] for n in ('org.gnome.TextEditor', 'org.regulus.Terminal'))
+    hypr('--batch', f'dispatch resizewindowpixel exact 760 600,{a};dispatch movewindowpixel exact 60 130,{a};dispatch resizewindowpixel exact 560 380,{b};dispatch movewindowpixel exact 840 160,{b}')
+    keys('m 1100 700')
+    time.sleep(2.5)
+
+    def drag():
+        keys('m 1120 176', 'd', *[f'g {x} {y} 500' for x, y in ((700, 420), (420, 640), (900, 560), (1150, 300), (640, 240), (1120, 176))], 'u')
+
+    def several(first, last, count, pause):
+        def act():
+            for _ in range(count):
+                keys(first, f'w {pause}', last, f'w {pause}')
+        return act
+
+    keys('k super+c', 'w 500', 'k super+c', 'w 400', 'k super+tab', 'w 700', 'k super+tab', 'w 500')      # 首次创建界面不计入
+    result |= {'idle': measure(group, 'idle', lambda: time.sleep(6)), 'drag': measure(group, 'drag', drag),
+              'panel': measure(group, 'panel', several('k super+c', 'k super+c', 5, 330)),
+              'overview': measure(group, 'overview', several('k super+tab', 'k super+tab', 4, 450)),
+              'space': measure(group, 'space', several('k super+2', 'k super+1', 3, 480))}
+    keys('m 400 500', 'c')
+    result['scroll'] = measure(group, 'scroll', lambda: keys(*['s 3', 'w 60'] * 40))
+    result['memory'] = memory(group)
+    return 'BENCH ' + json.dumps(result)
+
+
+def glass():
+    return scene(False)
+
+
+def solid():
+    return scene(True)
+
+
+def report(rows):
+    print(f'{"":14s}{"":12s}{"帧数":>5s}  {"间隔 ms 中位/P95":>16s}  {">25ms":>6s}  {"CPU ms 中位/P95":>15s}  {"GPU ms 中位/P95":>15s}  处理器占用 % 合成器/外壳/桥接')
+    for step, title in STEPS.items():
+        for key, name in NAMES.items():
+            r = rows[key][step]
+            pair = lambda v: '—' if v[0] is None else f'{v[0]:.1f} / {v[1]:.1f}'
+            print(f'{title:12s}{name:8s}{r["frames"]:6d}  {pair(r["gap"]):>16s}  {r["late"]:6d}  {pair(r["cpu"]):>15s}  {pair(r["gpu"]):>15s}  {r["load"]["compositor"]} / {r["load"]["shell"]} / {r["load"]["bridge"]}')
+    for key, name in NAMES.items():
+        m = rows[key]['memory']
+        print(f'{name}：内存（PSS）合成器 {m["compositor"]} MiB，外壳 {m["shell"]} MiB，桥接 {m["bridge"]} MiB')
+
+
+if __name__ == '__main__':
+    if sys.argv[1:2] == ['--inside']:
+        sys.exit(main(__file__, tuple(NAMES), {'glass': glass, 'solid': solid}))
+    import contextlib
+    import io
+    rows = {}
+    for name in NAMES:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            failed = outside(Path(__file__).resolve(), [name])
+        text = out.getvalue()
+        if failed or 'BENCH ' not in text:
+            sys.exit(text)
+        rows[name] = json.loads(text[text.index('BENCH ') + 6:])
+    (BASE / '.build/bench.json').write_text(json.dumps(rows, ensure_ascii=False, indent=1))
+    report(rows)

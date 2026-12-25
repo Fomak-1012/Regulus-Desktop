@@ -1,0 +1,101 @@
+/* Regulus 会话样式 · GTK 3。调整窗口按钮、常用控件与强调色，布局沿用 Adwaita。
+   GTK 3 没有媒体查询，深浅变量分段存放，由 look/apply 取用其一。 */
+@define-color rg_text rgba(0,0,0,.85);
+@define-color rg_dim rgba(0,0,0,.5);
+@define-color rg_bar #f4f7fc;
+@define-color rg_content #fcfdff;
+@define-color rg_line rgba(0,0,0,.09);
+@define-color rg_fill rgba(0,0,0,.055);
+@define-color rg_press rgba(0,0,0,.11);
+@define-color rg_control #ffffff;
+@define-color rg_menu #f1f5fb;
+@define-color rg_off #cfd6e1;
+@define-color rg_off_ring #bfc8d6;
+@define-color rg_window #f1f5fb;
+@define-color rg_edge rgba(0,0,0,.13);
+@define-color rg_track rgba(0,0,0,.12);
+@define-color rg_accent #3767d6;
+/* @DARK@ */
+@define-color rg_text rgba(255,255,255,.92);
+@define-color rg_dim rgba(255,255,255,.55);
+@define-color rg_bar #172133;
+@define-color rg_content #131b2b;
+@define-color rg_line rgba(255,255,255,.1);
+@define-color rg_fill rgba(255,255,255,.09);
+@define-color rg_press rgba(255,255,255,.16);
+@define-color rg_control rgba(255,255,255,.1);
+@define-color rg_menu #1b2537;
+@define-color rg_off #3d4a63;
+@define-color rg_off_ring #4a5872;
+@define-color rg_window #172133;
+@define-color rg_edge rgba(255,255,255,.13);
+@define-color rg_track rgba(255,255,255,.17);
+@define-color rg_accent #5b8aee;
+/* @RULES@ */
+@define-color theme_selected_bg_color @rg_accent;
+@define-color theme_selected_fg_color #ffffff;
+
+/* 圆角与投影由合成器统一处理 */
+decoration, decoration:backdrop { border-radius: 0; box-shadow: none; border: none; }
+
+headerbar, headerbar:backdrop, .titlebar:not(.solid-csd) {
+  min-height: 38px; padding: 0 8px; border-radius: 0; border: none; box-shadow: inset 0 -1px @rg_line;
+  background: @rg_bar; color: @rg_text; text-shadow: none;
+}
+headerbar .title { font-size: 13px; font-weight: 600; }
+headerbar .subtitle { font-size: 11px; }
+headerbar:backdrop .title { color: @rg_dim; }
+
+headerbar button.titlebutton, .titlebar button.titlebutton {
+  min-width: 14px; min-height: 14px; margin: 0 4.5px; padding: 0; border: none; border-radius: 99px; box-shadow: none; text-shadow: none;
+  -gtk-icon-shadow: none; -gtk-icon-source: none; color: transparent; background-image: none;
+}
+button.titlebutton.close { background-color: #3f66cf; box-shadow: inset 0 0 0 .6px rgba(0,0,0,.14); }
+button.titlebutton.minimize { background-color: #a9c8ff; box-shadow: inset 0 0 0 .6px rgba(0,0,0,.14); }
+button.titlebutton.maximize { background-color: #6f9cf2; box-shadow: inset 0 0 0 .6px rgba(0,0,0,.14); }
+button.titlebutton.close:hover { background-color: #e8705f; }
+button.titlebutton:active { background-image: image(rgba(0,0,0,.18)); }
+button.titlebutton:backdrop { background-color: @rg_off; box-shadow: inset 0 0 0 1px @rg_off_ring; }
+
+.background, .background:backdrop { background-color: @rg_window; color: @rg_text; }
+.view, .view:backdrop, list, list:backdrop, textview text, iconview { background-color: @rg_content; color: @rg_text; }
+
+button { min-height: 20px; border-radius: 9px; }
+button:not(.titlebutton):not(.flat):not(.suggested-action):not(.destructive-action) {
+  background: @rg_control; color: @rg_text; border: 1px solid @rg_edge; box-shadow: none; text-shadow: none; -gtk-icon-shadow: none;
+}
+button:not(.titlebutton):not(.flat):not(.suggested-action):not(.destructive-action):active,
+button:not(.titlebutton):not(.flat):not(.suggested-action):not(.destructive-action):checked { background: @rg_press; }
+button.suggested-action, button.suggested-action:backdrop {
+  background: @rg_accent; color: #ffffff; border: 1px solid transparent; box-shadow: none; text-shadow: none;
+}
+button.suggested-action:active { background: mix(@rg_accent, black, .16); }
+button.suggested-action:disabled { opacity: .45; }
+headerbar button:not(.titlebutton) {
+  min-height: 26px; min-width: 26px; padding: 0 8px; border-radius: 13px; border: none; color: @rg_text;
+  background: @rg_control; box-shadow: 0 0 0 1px @rg_line; text-shadow: none; -gtk-icon-shadow: none;
+}
+headerbar button:not(.titlebutton):hover { background: @rg_fill; }
+headerbar button:not(.titlebutton):active, headerbar button:not(.titlebutton):checked { background: @rg_press; }
+entry, spinbutton { border-radius: 9px; background: @rg_content; color: @rg_text; border-color: @rg_edge; box-shadow: none; }
+entry:focus, spinbutton:focus { border-color: @rg_accent; box-shadow: inset 0 0 0 1px @rg_accent; }
+selection, *:selected { background-color: @rg_accent; color: #ffffff; }
+row:selected, .view:selected, treeview.view:selected, iconview:selected { background-color: @rg_accent; color: #ffffff; }
+
+switch, switch slider { border-radius: 99px; }
+switch { background: @rg_track; border: 1px solid transparent; }
+switch:checked { background: @rg_accent; border-color: transparent; }
+switch slider, switch:checked slider { background: #ffffff; border: none; box-shadow: 0 1px 3px rgba(0,0,0,.28); }
+check, radio { min-width: 15px; min-height: 15px; background: @rg_content; border: 1px solid @rg_edge; box-shadow: none; color: transparent; -gtk-icon-shadow: none; }
+check { border-radius: 4.5px; }
+check:checked, radio:checked, check:indeterminate { background: @rg_accent; border-color: transparent; color: #ffffff; }
+scale trough, progressbar trough, levelbar trough { min-height: 4px; border: none; border-radius: 9px; background: @rg_track; box-shadow: none; }
+scale highlight, progressbar progress, levelbar block.filled { min-height: 4px; border: none; border-radius: 9px; background: @rg_accent; box-shadow: none; }
+scale slider { min-width: 18px; min-height: 18px; margin: -8px; background: #ffffff; border: none; border-radius: 99px; box-shadow: 0 1px 4px rgba(0,0,0,.3), 0 0 0 1px rgba(0,0,0,.05); }
+
+menu, .menu, .context-menu { padding: 5px 0; border-radius: 0; background: @rg_menu; color: @rg_text; border: 1px solid @rg_line; }
+menu menuitem, .menu menuitem { min-height: 18px; margin: 0 5px; padding: 4px 9px; border-radius: 7px; }
+menu menuitem:hover, .menu menuitem:hover { background: @rg_accent; color: #ffffff; }
+popover.background { border-radius: 13px; background: @rg_menu; border: 1px solid @rg_line; }
+tooltip, tooltip.background { border-radius: 7px; background: @rg_menu; color: @rg_text; border: 1px solid @rg_line; }
+scrollbar, scrollbar trough { background: transparent; border: none; }

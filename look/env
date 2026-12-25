@@ -1,0 +1,16 @@
+# 由 session 以「. look/env」读取，仅影响本会话随后启动的进程。
+# 会话数据目录在最前，配置覆盖、候选窗主题与图标由此生效，不需要改动家目录。
+look=$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd -P)
+desk=${XDG_RUNTIME_DIR:?}/regulus
+case ":${XDG_DATA_DIRS:=/usr/local/share:/usr/share}:" in
+  *":$desk/share:"*) ;;
+  *) export REGULUS_DATA_DIRS=$XDG_DATA_DIRS          # 供 look/apply off 还原
+     export XDG_DATA_DIRS="$desk/share:${look%/*}/share:$XDG_DATA_DIRS" ;;
+esac
+export FONTCONFIG_FILE=$look/fonts.conf
+export PANGO_LANGUAGE=zh-cn:en                        # 系统区域是英文，汉字仍按简体选形
+export XCURSOR_THEME=Adwaita XCURSOR_SIZE=24
+# 候选窗：会话目录只放外观一项，其余依次读取用户原有配置，不写回。
+export FCITX_CONFIG_HOME=$desk/fcitx5
+export FCITX_CONFIG_DIRS="${XDG_CONFIG_HOME:-$HOME/.config}/fcitx5:/etc/xdg/fcitx5"
+unset look desk

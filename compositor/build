@@ -1,0 +1,96 @@
+#!/usr/bin/python3
+"""构建只供本机合成器使用的插件。头文件来自已锁定校验值的 Ubuntu 软件包，只解包到 .build。
+
+  compositor/build               玻璃、窗口框架、手势三个插件
+  compositor/build glass         指定插件
+  compositor/build synthetic     手势回归使用的合成滑动事件，不参与部署
+  compositor/build meter         性能对照使用的逐帧计时，不参与部署
+"""
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import subprocess as sp
+import sys
+import tempfile
+
+src = Path(__file__).resolve().parent
+base = src.parent
+lock = src / 'headers.lock'
+store = base / '.build/pkg'
+out = base / '.build/compositor'
+PLUGINS = {'glass': src / 'glass.cpp', 'frame': src / 'frame.cpp', 'gestures': base / 'gestures/plugin.cpp'}
+EXTRA = {'synthetic': base / 'gestures/tests/synthetic.cpp', 'meter': src / 'tests/meter.cpp'}
+
+
+def headers():
+    """按锁文件内容缓存解包结果，重复构建无需再次解包。"""
+    rows = lock.read_text().splitlines()
+    tag = hashlib.sha256('\n'.join(rows).encode()).hexdigest()[:16]
+    target = out / ('include-' + tag)
+    if target.is_dir():
+        return target / 'usr/include'
+    out.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=out) as tmp:
+        stage = Path(tmp) / 'stage'
+        stage.mkdir()
+        cache = None
+        for row in rows:
+            package, version, name, digest = row.split()
+            deb = store / name
+            if not deb.is_file():
+                if cache is None:
+                    import apt
+                    cache = apt.Cache()
+                release = cache[package].versions.get(version)
+                if (not release or release.record['SHA256'] != digest or
+                        not all(o.trusted and o.origin == 'Ubuntu' and o.archive.startswith('resolute')
+                                for o in release.origins)):
+                    raise SystemExit(f'找不到匹配的可信 Ubuntu 头文件 {package}={version}')
+                store.mkdir(parents=True, exist_ok=True)
+                sp.run(['/usr/bin/apt-get', 'download', f'{package}={version}'], cwd=store, check=True)
+            if hashlib.sha256(deb.read_bytes()).hexdigest() != digest:
+                raise SystemExit(f'文件校验失败 {name}')
+            sp.run(['dpkg-deb', '-x', deb, stage], check=True)
+        os.replace(stage, target)
+    return target / 'usr/include'
+
+
+def symbols(file, flag):
+    text = sp.run(['nm', '-D', flag, file], capture_output=True, text=True, check=True).stdout
+    return {line.split()[-1].split('@')[0] for line in text.splitlines() if ' w ' not in line and line.strip()}
+
+
+def missing(files):
+    """插件由合成器在运行时解析，构建时先核对每个符号都能从合成器或它的依赖库中找到。"""
+    host = '/usr/bin/Hyprland'
+    libs = [part for part in sp.run(['ldd', host], capture_output=True, text=True, check=True).stdout.split() if part.startswith('/')]
+    known = set().union(*(symbols(f, '--defined-only') for f in [host, *libs]))
+    return sorted(set().union(*(symbols(f, '--undefined-only') for f in files)) - known)
+
+
+def main(names):
+    sp.run([base / 'gestures/load', '--check'], check=True, stdout=sp.DEVNULL)
+    inc = headers()
+    jobs = []
+    for name in names or PLUGINS:
+        if name not in PLUGINS | EXTRA:
+            raise SystemExit('可构建的插件：' + ' '.join(PLUGINS | EXTRA))
+        tmp = out / f'.regulus-{name}.so'
+        jobs.append((name, tmp, sp.Popen(
+            ['g++', '-std=c++23', '-shared', '-fPIC', '-O2', '-Wall', '-Wextra', '-isystem', inc,
+             *[x for d in ('pixman-1', 'hyprland/protocols', 'hyprland', 'cairo', 'libdrm') for x in ('-isystem', inc / d)],
+             '-isystem', '/usr/include/libdrm', '-Wl,-z,relro,-z,now,-z,nodelete', *os.environ.get('CXXFLAGS', '').split(), (PLUGINS | EXTRA)[name], '-o', tmp])))
+    failed = [name for name, _, job in jobs if job.wait()]
+    if failed:
+        raise SystemExit('构建失败：' + ' '.join(failed))
+    if lost := missing([tmp for _, tmp, _ in jobs]):
+        raise SystemExit('合成器没有导出这些符号，插件将无法加载：' + ' '.join(lost[:8]))
+    for name, tmp, _ in jobs:
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, out / f'regulus-{name}.so')
+        print(out / f'regulus-{name}.so')
+
+
+if __name__ == '__main__':
+    main(sys.argv[1:])

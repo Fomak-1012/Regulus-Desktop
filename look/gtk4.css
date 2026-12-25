@@ -1,0 +1,375 @@
+/* Regulus 会话样式 · GTK 4 与 libadwaita
+   由 look/apply 写入 $XDG_RUNTIME_DIR/regulus/gtk4.css，注销后消失。
+   外观规范见 docs/design.md，尺寸单位为逻辑像素。 */
+
+:root {
+  --rg-text: rgb(0 0 0 / 85%);
+  --rg-dim: rgb(0 0 0 / 50%);
+  --rg-faint: rgb(0 0 0 / 26%);
+  --rg-line: rgb(0 0 0 / 9%);
+  --rg-content: #fcfdff;
+  --rg-panel: #edf2f9;
+  --rg-panel-flat: #edf2f9;
+  --rg-hover: rgb(0 0 0 / 3.5%);
+  --rg-fill: rgb(0 0 0 / 5.5%);
+  --rg-press: rgb(0 0 0 / 10%);
+  --rg-glass: #ffffff;
+  --rg-glass-hover: #f4f4f5;
+  --rg-glass-press: #e6e6e7;
+  --rg-glass-edge: 0 3px 11px rgb(0 0 0 / 7%), 0 0 1px rgb(0 0 0 / 16%);
+  --rg-control: rgb(0 0 0 / 6.5%);
+  --rg-field: #ffffff;
+  --rg-field-edge: inset 0 0 0 1px rgb(0 0 0 / 10%);
+  --rg-menu: rgb(241 245 251 / 82%);
+  --rg-menu-edge: rgb(0 0 0 / 13%);
+  --rg-menu-shine: inset 0 0 0 1px rgb(255 255 255 / 55%);
+  --rg-menu-shadow: 0 8px 22px rgb(0 0 0 / 17%), 0 1px 3px rgb(0 0 0 / 8%);
+  --rg-pick: linear-gradient(to bottom, #6a92ec, #4672da);
+  --rg-accent: #3767d6;
+  --rg-accent-top: #5583e6;
+  --rg-select: #cbdcfd;
+  --rg-tabs: rgb(0 0 0 / 10%);
+  --rg-tab: #fbfbfb;
+  --rg-thumb: #ffffff;
+  --rg-off: rgb(0 0 0 / 14%);
+  --rg-bar: rgb(0 0 0 / 34%);
+  --rg-light-off: #cfd6e1;
+  --rg-light-off-edge: #bfc8d6;
+  --rg-tip: #f1f5fb;
+
+  --window-radius: 0px;
+  --accent-bg-color: var(--rg-accent);
+  --accent-fg-color: #ffffff;
+  --accent-color: #2f5cc4;
+  --destructive-bg-color: #ff3b30;
+  --destructive-color: #d92b21;
+  --success-bg-color: #34c759;
+  --warning-bg-color: #ff9f0a;
+  --error-bg-color: #ff3b30;
+  --window-bg-color: #fcfdff;
+  --window-fg-color: var(--rg-text);
+  --view-bg-color: #fcfdff;
+  --view-fg-color: var(--rg-text);
+  --headerbar-bg-color: #fcfdff;
+  --headerbar-fg-color: var(--rg-text);
+  --headerbar-backdrop-color: #fcfdff;
+  --headerbar-shade-color: rgb(0 0 0 / 7%);
+  --sidebar-bg-color: #ffffff;
+  --sidebar-fg-color: var(--rg-text);
+  --sidebar-backdrop-color: #ffffff;
+  --sidebar-border-color: transparent;
+  --sidebar-shade-color: rgb(0 0 0 / 5%);
+  --secondary-sidebar-bg-color: #ffffff;
+  --secondary-sidebar-fg-color: var(--rg-text);
+  --secondary-sidebar-backdrop-color: #ffffff;
+  --secondary-sidebar-border-color: transparent;
+  --card-bg-color: #f1f5fb;
+  --card-fg-color: var(--rg-text);
+  --card-shade-color: rgb(0 0 0 / 7%);
+  --dialog-bg-color: #f6f9fd;
+  --dialog-fg-color: var(--rg-text);
+  --popover-bg-color: var(--rg-menu);
+  --popover-fg-color: var(--rg-text);
+  --popover-shade-color: rgb(0 0 0 / 6%);
+  --thumbnail-bg-color: #ffffff;
+  --thumbnail-fg-color: var(--rg-text);
+  --overview-bg-color: #e8eef7;
+  --shade-color: rgb(0 0 0 / 8%);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --rg-text: rgb(255 255 255 / 92%);
+    --rg-dim: rgb(255 255 255 / 55%);
+    --rg-faint: rgb(255 255 255 / 27%);
+    --rg-line: rgb(255 255 255 / 10%);
+    --rg-content: #131b2b;
+    --rg-panel: #0f1624;
+    --rg-panel-flat: #0f1624;
+        --rg-hover: rgb(255 255 255 / 5%);
+    --rg-fill: rgb(255 255 255 / 9%);
+    --rg-press: rgb(255 255 255 / 15%);
+    --rg-glass: rgb(255 255 255 / 5.5%);
+    --rg-glass-hover: rgb(255 255 255 / 10%);
+    --rg-glass-press: rgb(255 255 255 / 17%);
+    --rg-glass-edge: inset 0 0 0 1px rgb(255 255 255 / 13%), 0 3px 11px rgb(0 0 0 / 16%);
+    --rg-control: rgb(255 255 255 / 12%);
+    --rg-field: rgb(255 255 255 / 5%);
+    --rg-field-edge: inset 0 0 0 1px rgb(255 255 255 / 13%);
+    --rg-menu: rgb(27 37 56 / 76%);
+    --rg-menu-edge: rgb(0 0 0 / 62%);
+    --rg-menu-shine: inset 0 0 0 1px rgb(255 255 255 / 15%);
+    --rg-menu-shadow: 0 8px 24px rgb(0 0 0 / 38%), 0 1px 3px rgb(0 0 0 / 22%);
+    --rg-pick: linear-gradient(to bottom, #5a87ea, #3b64c8);
+    --rg-accent: #5b8aee;
+    --rg-accent-top: #74a0f6;
+    --rg-select: #34507f;
+    --rg-tabs: rgb(0 0 0 / 28%);
+    --rg-tab: rgb(255 255 255 / 15%);
+    --rg-thumb: #f2f2f3;
+    --rg-off: rgb(255 255 255 / 19%);
+    --rg-bar: rgb(255 255 255 / 34%);
+    --rg-light-off: #3d4a63;
+    --rg-light-off-edge: #4a5872;
+    --rg-tip: #222f47;
+
+    --accent-color: #8fb2ff;
+    --destructive-bg-color: #ff453a;
+    --destructive-color: #ff7a71;
+    --success-bg-color: #30b454;
+    --warning-bg-color: #ff9f0a;
+    --error-bg-color: #ff453a;
+    --window-bg-color: #131b2b;
+    --view-bg-color: #131b2b;
+    --headerbar-bg-color: #131b2b;
+    --headerbar-backdrop-color: #131b2b;
+    --headerbar-shade-color: rgb(0 0 0 / 40%);
+    --sidebar-bg-color: #131b2b;
+    --sidebar-backdrop-color: #131b2b;
+    --secondary-sidebar-bg-color: #131b2b;
+    --secondary-sidebar-backdrop-color: #131b2b;
+    --card-bg-color: rgb(255 255 255 / 5%);
+    --card-shade-color: rgb(255 255 255 / 8%);
+    --dialog-bg-color: #1b2537;
+    --popover-shade-color: rgb(0 0 0 / 25%);
+    --thumbnail-bg-color: #1b2537;
+    --overview-bg-color: #0c1220;
+    --shade-color: rgb(0 0 0 / 28%);
+  }
+}
+
+/* 部分应用仍按旧名称取色，与上面的变量保持一致。 */
+@define-color accent_color #2f5cc4;
+@define-color accent_bg_color #3767d6;
+@define-color accent_fg_color #ffffff;
+@define-color destructive_bg_color #ff3b30;
+@define-color success_bg_color #34c759;
+@define-color window_bg_color #fcfdff;
+@define-color window_fg_color rgb(0 0 0 / 85%);
+@define-color view_bg_color #fcfdff;
+@define-color view_fg_color rgb(0 0 0 / 85%);
+@define-color headerbar_bg_color #fcfdff;
+@define-color headerbar_fg_color rgb(0 0 0 / 85%);
+@define-color headerbar_backdrop_color #fcfdff;
+@define-color sidebar_bg_color #edf2f9;
+@define-color sidebar_fg_color rgb(0 0 0 / 85%);
+@define-color card_bg_color #f1f5fb;
+@define-color card_fg_color rgb(0 0 0 / 85%);
+@define-color dialog_bg_color #f6f9fd;
+@define-color dialog_fg_color rgb(0 0 0 / 85%);
+@define-color popover_bg_color #f1f5fb;
+@define-color popover_fg_color rgb(0 0 0 / 85%);
+@media (prefers-color-scheme: dark) {
+  @define-color accent_color #8fb2ff;
+  @define-color accent_bg_color #5b8aee;
+  @define-color accent_fg_color #ffffff;
+  @define-color destructive_bg_color #ff453a;
+  @define-color success_bg_color #30b454;
+  @define-color window_bg_color #131b2b;
+  @define-color window_fg_color rgb(255 255 255 / 92%);
+  @define-color view_bg_color #131b2b;
+  @define-color view_fg_color rgb(255 255 255 / 92%);
+  @define-color headerbar_bg_color #131b2b;
+  @define-color headerbar_fg_color rgb(255 255 255 / 92%);
+  @define-color headerbar_backdrop_color #131b2b;
+  @define-color sidebar_bg_color #0f1624;
+  @define-color sidebar_fg_color rgb(255 255 255 / 92%);
+  @define-color card_bg_color rgb(255 255 255 / 5%);
+  @define-color card_fg_color rgb(255 255 255 / 92%);
+  @define-color dialog_bg_color #1b2537;
+  @define-color dialog_fg_color rgb(255 255 255 / 92%);
+  @define-color popover_bg_color #1b2537;
+  @define-color popover_fg_color rgb(255 255 255 / 92%);
+}
+
+/* 窗口。圆角、描边与投影交给合成器，客户端不重复绘制。 */
+window.csd, window.csd:backdrop { border-radius: 0; outline: none; box-shadow: none; }
+selection, text > selection, label > selection { background-color: var(--rg-select); color: inherit; }
+
+/* 窗口按钮：靠右排列，由浅到深三枚蓝点，直径 14，间距 23，圆心距右上各 26。悬停任意一个时同时显示字形，指针落在关闭上变为暖红。 */
+windowcontrols { --rg-ring: rgba(0,0,0,.14); border-spacing: 9px; margin: 0; padding: 0; }
+windowcontrols.start:not(.empty) { margin: 0 10px 0 11px; }
+windowcontrols.end:not(.empty) { margin: 0 11px 0 10px; }
+headerbar windowcontrols > button.image-button, headerbar windowcontrols > button.image-button:hover, headerbar windowcontrols > button.image-button:active,
+.sidebar-pane headerbar windowcontrols > button.image-button, .sidebar-pane headerbar windowcontrols > button.image-button:hover, windowcontrols > button {
+  min-width: 14px; min-height: 14px; margin: 0; padding: 0; border-radius: 99px; background: none; box-shadow: none; opacity: 1;
+}
+windowcontrols > button > image, headerbar.default-decoration windowcontrols > button > image {
+  min-width: 14px; min-height: 14px; margin: 0; padding: 0; border-radius: 99px; -gtk-icon-size: 14px; color: transparent; transition: none;
+  background: var(--rg-glyph) center / 14px 14px no-repeat var(--rg-lamp); box-shadow: inset 0 0 0 .6px var(--rg-ring); --rg-glyph: none;
+}
+windowcontrols > button.close { --rg-lamp: #3f66cf; }
+windowcontrols > button.minimize { --rg-lamp: #a9c8ff; }
+windowcontrols > button.maximize { --rg-lamp: #6f9cf2; }
+windowcontrols > button.close:hover { --rg-lamp: #e8705f; }
+windowcontrols:hover > button.close > image { --rg-glyph: url("@LOOK@/glyph/close.svg"); }
+windowcontrols:hover > button.minimize:not(:disabled) > image { --rg-glyph: url("@LOOK@/glyph/minimize.svg"); }
+windowcontrols:hover > button.maximize:not(:disabled) > image { --rg-glyph: url("@LOOK@/glyph/zoom.svg"); }
+windowcontrols > button:active > image { background-color: color-mix(in srgb, var(--rg-lamp) 80%, black); }
+windowcontrols:not(:hover) > button:backdrop, windowcontrols > button:disabled { --rg-lamp: var(--rg-light-off); --rg-ring: var(--rg-light-off-edge); }
+windowcontrols > .icon { margin: 0; }
+
+/* 工具栏：总高 52，控件高 36，与内容同底，不画分隔线。 */
+headerbar, headerbar:backdrop { min-height: 52px; box-shadow: none; transition: none; }
+headerbar:backdrop > windowhandle { filter: none; }
+headerbar:backdrop > windowhandle > box > * { color: var(--rg-dim); }
+headerbar > windowhandle > box, toolbarview > .top-bar headerbar > windowhandle > box,
+toolbarview > .top-bar .collapse-spacing headerbar > windowhandle > box { padding: 8px; }
+toolbarview > .top-bar .collapse-spacing headerbar { min-height: 52px; }
+toolbarview > .top-bar .collapse-spacing { padding: 0; }
+headerbar.default-decoration, toolbarview > .top-bar headerbar.default-decoration { min-height: 34px; }
+headerbar.default-decoration > windowhandle > box, toolbarview > .top-bar headerbar.default-decoration > windowhandle > box { padding: 4px 4px; }
+headerbar .title, windowtitle .title { font-size: 13px; font-weight: 600; }
+headerbar .subtitle, windowtitle .subtitle { font-size: 11px; }
+
+/* 工具栏按钮：图标按钮为圆形，文字按钮为胶囊。红黄绿按钮、浮层和输入框内的按钮在后面各自还原。 */
+headerbar button, headerbar menubutton > button, headerbar splitbutton {
+  min-height: 36px; padding: 0 14px; border-radius: 18px; background: var(--rg-glass); box-shadow: var(--rg-glass-edge); color: inherit;
+  font-weight: 500; transition: background-color 120ms ease-out;
+}
+/* 半径略小于边长一半。两者恰好相等时，渲染器会在圆形投影中央留下一条细线。 */
+headerbar button.image-button, headerbar menubutton > button.image-button { min-width: 36px; padding: 0; border-radius: 17.4px; -gtk-icon-size: 16px; }
+headerbar button:hover, headerbar menubutton > button:hover { background: var(--rg-glass-hover); }
+headerbar button:active, headerbar button:checked, headerbar menubutton > button:checked { background: var(--rg-glass-press); }
+headerbar button.suggested-action, headerbar menubutton.suggested-action > button { background: linear-gradient(to bottom, var(--rg-accent-top), var(--rg-accent)); color: white; }
+headerbar button.destructive-action { background: var(--destructive-bg-color); color: white; }
+headerbar button:disabled { color: var(--rg-faint); filter: none; }
+headerbar splitbutton { padding: 0; }
+headerbar splitbutton > button, headerbar splitbutton > menubutton > button, headerbar splitbutton > button.image-button, headerbar splitbutton > menubutton > button.image-button {
+  min-height: 28px; margin: 4px; padding: 0; border-radius: 14px; background: none; box-shadow: none;
+}
+headerbar splitbutton > button.image-button { min-width: 32px; margin-right: 0; }
+headerbar splitbutton > menubutton > button.image-button { min-width: 22px; margin-left: 0; -gtk-icon-size: 12px; }
+headerbar splitbutton > separator { min-width: 1px; margin: 9px 3px; background: var(--rg-line); }
+headerbar splitbutton > button:hover, headerbar splitbutton > menubutton > button.image-button:hover { background: var(--rg-hover); }
+headerbar splitbutton > menubutton > button.image-button:checked { background: var(--rg-fill); }
+headerbar .linked > button { margin: 0; }
+headerbar popover button, headerbar popover button.image-button, headerbar popover menubutton > button.image-button,
+headerbar entry button, headerbar entry button.image-button {
+  min-width: 26px; min-height: 26px; padding: 0; border-radius: 99px; background: none; box-shadow: none; font-weight: 400;
+}
+headerbar popover button.text-button { padding: 0 12px; }
+headerbar popover button:not(.flat), headerbar popover button.image-button { background: var(--rg-control); }
+headerbar popover button:hover, headerbar popover button.image-button:hover { background: var(--rg-press); }
+
+/* 边栏：贴齐窗口边缘，以深浅与一条细线区分。 */
+.sidebar-pane, .sidebar-pane:backdrop, .sidebar-pane:dir(ltr), .sidebar-pane:dir(rtl) { background: var(--rg-content); box-shadow: none; transition: none; }
+.sidebar-pane > toolbarview, .sidebar-pane > navigation-view, .sidebar-pane > navigation-view-page {
+  margin: 0; border-radius: 0; background: var(--rg-panel); box-shadow: inset -1px 0 var(--rg-line);
+}
+.sidebar-pane headerbar { min-height: 52px; }
+.sidebar-pane headerbar > windowhandle > box, .sidebar-pane toolbarview > .top-bar headerbar > windowhandle > box { padding: 0 8px 0 10px; }
+.sidebar-pane headerbar button.image-button, .sidebar-pane headerbar menubutton > button.image-button {
+  min-width: 28px; min-height: 28px; border-radius: 9px; background: none; box-shadow: none; color: var(--rg-dim);
+}
+.sidebar-pane headerbar button.image-button:hover, .sidebar-pane headerbar button.image-button:checked { background: var(--rg-fill); color: inherit; }
+.navigation-sidebar { padding: 7px 0 8px; }
+.navigation-sidebar > row { min-height: 32px; margin: 0 10px; padding: 0 9px; border-radius: 9px; font-size: 13px; -gtk-icon-size: 19px; }
+placessidebar .navigation-sidebar > row { padding: 0 9px; }
+placessidebar .navigation-sidebar > row > revealer { padding: 0; }
+.navigation-sidebar row.activatable:hover { background: var(--rg-hover); }
+.navigation-sidebar row:selected, .navigation-sidebar row.activatable:selected, .navigation-sidebar row.activatable:selected:hover { background: var(--rg-fill); color: var(--accent-color); }
+.navigation-sidebar row.activatable:active { background: var(--rg-press); }
+.navigation-sidebar > separator, .navigation-sidebar > .header > separator { margin: 7px 18px; background: var(--rg-line); }
+.navigation-sidebar > .header > .heading { margin: 12px 18px 4px; font-size: 11px; font-weight: 600; color: var(--rg-dim); }
+
+/* 菜单与浮层：半径 13，行高 26，高亮内缩 5。 */
+popover > contents, popover > arrow {
+  background: var(--rg-menu); color: var(--rg-text); border: 1px solid var(--rg-menu-edge); background-clip: padding-box;
+  box-shadow: var(--rg-menu-shine), var(--rg-menu-shadow);
+}
+popover > contents { padding: 10px; border-radius: 12px; }
+popover.menu > arrow { min-width: 0; min-height: 0; border: none; background: none; box-shadow: none; }
+popover.menu > contents { padding: 0; min-width: 140px; }
+popover.menu > contents > stack > box, popover.menu > contents > scrolledwindow > viewport > stack > box { padding: 5px; }
+popover.menu modelbutton { min-height: 26px; padding: 0 11px; border-radius: 8px; font-size: 13px; transition: none; }
+popover.menu modelbutton:hover, popover.menu modelbutton:selected, popover.menu modelbutton:active,
+popover.menu list > row.activatable:hover, popover.menu listview > row:hover, popover.menu listview > row:hover:selected.activatable { background: var(--rg-pick); color: white; }
+popover.menu modelbutton:hover accelerator, popover.menu modelbutton:selected accelerator { color: rgb(255 255 255 / 85%); }
+popover.menu modelbutton:disabled { background: none; color: var(--rg-faint); filter: none; }
+popover.menu separator { min-height: 1px; margin: 5px 11px; background: var(--rg-line); }
+popover.menu label.title { padding: 5px 11px 3px; font-size: 11px; font-weight: 600; color: var(--rg-dim); opacity: 1; }
+popover.menu accelerator { color: var(--rg-dim); font-size: 13px; }
+popover.menu accelerator:dir(ltr) { margin-left: 26px; }
+popover.menu modelbutton:disabled accelerator { color: var(--rg-faint); }
+popover.menu modelbutton arrow { opacity: 65%; -gtk-icon-size: 12px; }
+popover.menu check, popover.menu radio { border: none; background: none; box-shadow: none; color: inherit; }
+popover.menu check:checked, popover.menu radio:checked { -gtk-icon-source: -gtk-icontheme("object-select-symbolic"); }
+popover.menu list > row, popover.menu listview > row { min-height: 26px; padding: 0 11px; border-radius: 8px; }
+popover.menu box.circular-buttons { padding: 8px 8px 4px; }
+
+/* 按钮与表单 */
+button { border-radius: 8px; }
+button.text-button, button.image-text-button { min-height: 20px; padding: 5px 14px; }
+button.pill, dialog.alert .response-area > button, .dialog-action-area > button { min-height: 22px; padding: 4px 18px; border-radius: 99px; }
+button.suggested-action:not(:disabled) { background: linear-gradient(to bottom, var(--rg-accent-top), var(--rg-accent)); }
+button.circular { border-radius: 99px; }
+entry, spinbutton:not(.vertical), .entry { min-height: 28px; border-radius: 8px; background: var(--rg-field); box-shadow: var(--rg-field-edge); }
+entry:focus-within, spinbutton:focus-within { outline: 3px solid rgb(from var(--rg-accent) r g b / 42%); outline-offset: -1px; }
+entry.search, searchbar entry, headerbar entry { border-radius: 99px; }
+headerbar entry { min-height: 36px; box-shadow: var(--rg-glass-edge); background: var(--rg-glass); }
+headerbar entry:focus-within { outline-width: 2px; outline-offset: -2px; }
+switch { padding: 2px; border-radius: 99px; background: var(--rg-off); }
+switch > slider { min-width: 19px; min-height: 16px; border-radius: 99px; background: white; box-shadow: 0 1px 3px rgb(0 0 0 / 22%); }
+switch:checked { background: var(--rg-accent); }
+check, radio { min-width: 14px; min-height: 14px; -gtk-icon-size: 14px; }
+check { border-radius: 4.5px; }
+scale { padding: 10px; }
+scale > trough { min-height: 4px; min-width: 4px; }
+scale > trough > slider { min-width: 22px; min-height: 15px; margin: -6px -8px; border-radius: 99px; background: var(--rg-thumb); box-shadow: 0 0 0 .5px rgb(0 0 0 / 9%), 0 1px 4px rgb(0 0 0 / 22%); }
+
+/* 标签栏：灰色胶囊内的浮起标签 */
+tabbar .box { padding: 0 8px 7px; background: none; box-shadow: none; }
+toolbarview > .top-bar .collapse-spacing tabbar tabbox, tabbar tabbox { min-height: 24px; padding: 2px 0; border-radius: 14px; background: var(--rg-tabs); }
+tabbar tabbox.single-tab { background: none; }
+tabbar tabbox > tabboxchild { border-radius: 12px; }
+tabbar tab, dnd tab { min-height: 24px; padding: 0 3px; border-radius: 12px; font-size: 12px; }
+tabbar tab button.image-button, dnd tab button.image-button { min-width: 18px; min-height: 18px; margin: 3px 0; border-radius: 99px; -gtk-icon-size: 11px; }
+tabbar tab:selected, tabbar tab:selected:hover { background: var(--rg-tab); box-shadow: 0 1px 4px rgb(0 0 0 / 12%); }
+tabbar tabbox > separator { margin: 7px 0; }
+
+/* 滚动条、提示、对话框、卡片 */
+scrollbar > range > trough > slider { background-color: var(--rg-bar); }
+scrollbar.overlay-indicator > range > trough > slider { outline: none; }
+scrollbar.overlay-indicator.vertical:not(.hovering) > range > trough > slider { min-width: 6px; }
+scrollbar.overlay-indicator.horizontal:not(.hovering) > range > trough > slider { min-height: 6px; }
+tooltip.background { border-radius: 7px; background: var(--rg-tip); color: var(--rg-text); box-shadow: 0 0 0 .5px var(--rg-menu-edge), 0 2px 7px rgb(0 0 0 / 14%); }
+tooltip > box { padding: 3px 7px; font-size: 11px; }
+.card, list.boxed-list, list.content { border-radius: 10px; box-shadow: none; }
+list.boxed-list-separate > row { border-radius: 10px; box-shadow: none; }
+row > box.header { min-height: 42px; }
+floating-sheet > sheet { border-radius: 12px; }
+dialog.alert sheet { border-radius: 14px; }
+
+/* 文件管理器：前进后退合为一枚胶囊，路径按标题排印。 */
+headerbar box.start > stack > widget > box { border-radius: 18px; background: var(--rg-glass); box-shadow: var(--rg-glass-edge); }
+headerbar box.start > stack > widget > box > button.image-button { background: none; box-shadow: none; -gtk-icon-size: 17px; }
+headerbar box.start > stack > widget > box > button.image-button:first-child { border-radius: 18px 0 0 18px; margin-right: -3px; }
+headerbar box.start > stack > widget > box > button.image-button:last-child { border-radius: 0 18px 18px 0; margin-left: -3px; }
+headerbar box.start > stack > widget > box > button.image-button:hover { background: var(--rg-hover); }
+.nautilus-pathbar { background: none; box-shadow: none; border-radius: 9px; }
+.nautilus-path-button.text-button, .nautilus-path-button.image-text-button, .nautilus-path-button {
+  min-height: 24px; margin: 6px 0; padding: 0 5px; border-radius: 7px; background: none; box-shadow: none;
+}
+.nautilus-path-button label { font-size: 15px; font-weight: 600; }
+.nautilus-path-button:not(.current-dir) label { font-size: 13px; font-weight: 400; font-variation-settings: "wght" 400; }
+.nautilus-path-button:not(.current-dir):hover { background: var(--rg-hover); }
+.nautilus-pathbar > menubutton > button { min-width: 36px; margin: 0; padding: 0; border-radius: 17.4px; background: var(--rg-glass); box-shadow: var(--rg-glass-edge); }
+.nautilus-grid-view gridview { padding: 10px 18px 18px; }
+.nautilus-grid-view gridview > child, .nautilus-grid-view gridview > child:hover, .nautilus-grid-view gridview > child:selected { background: none; }
+.nautilus-grid-view .nautilus-view-cell label { font-size: 12px; padding: 1px 5px; border-radius: 5px; }
+.nautilus-grid-view gridview > child:selected .icon-ui-labels-box > label:first-child { background: var(--rg-pick); color: white; }
+.nautilus-grid-view gridview > child:hover .nautilus-view-cell { background: var(--rg-hover); }
+.nautilus-list-view columnview > listview { padding-top: 4px; border-spacing: 0; }
+.nautilus-list-view columnview > header > button { min-height: 24px; padding: 0 6px; background: none; box-shadow: none; }
+.nautilus-list-view columnview > header > button label { font-size: 11px; font-weight: 500; color: var(--rg-dim); }
+.nautilus-list-view .nautilus-view-cell { padding: 3px 6px; font-size: 13px; }
+.nautilus-list-view columnview > listview > row { border-radius: 7px; }
+.nautilus-list-view columnview > listview > row:hover { background: var(--rg-hover); }
+.nautilus-list-view columnview > listview > row:selected { background: var(--rg-accent); color: white; }
+.nautilus-list-view columnview > listview > row:selected label, .nautilus-list-view columnview > listview > row:selected button { color: white; }
+.floating-bar { margin: 0 14px 12px; padding: 1px 6px; border-radius: 99px; background: var(--rg-tip); box-shadow: var(--rg-glass-edge); font-size: 12px; }
+.nautilus-grid-view gridview > child:selected .nautilus-view-cell { background: var(--rg-fill); }
+
+/* 文稿正文与窗口同底，不使用配色方案自带的灰底。 */
+textview.sourceview, textview.sourceview > text, textview.sourceview > border.left > gutter, textview.sourceview > border.right > gutter { background-color: var(--rg-content); }

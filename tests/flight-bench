@@ -1,0 +1,88 @@
+#!/usr/bin/python3
+"""在隔离桌面用正式窗口、玻璃底托和实际速度测最小化与还原。
+
+  tests/flight-bench           计时插件按 60 Hz 放行
+  tests/flight-bench raw       直接观察无头输出上的调度
+"""
+import json
+import os
+from pathlib import Path
+import subprocess as sp
+import sys
+import time
+
+sys.dont_write_bytecode = True
+from common import BASE, find, hypr, keys, run, shell, start, until
+
+FILES = 'org.gnome.Nautilus'
+
+
+def record(mode):
+    assert os.environ.get('REGULUS_LAB') == 'inside' and str(Path.home()).startswith('/tmp/rg.')
+    shell({'dock': 'pin', 'top': 'pin', 'theme': 'light'})
+    assert hypr('plugin', 'load', BASE / '.build/compositor/regulus-meter.so') == 'ok'
+    run('python3', BASE / 'tests/fixtures.py', Path.home() / '科研')
+    start('nautilus', Path.home() / '科研')
+    addr = 'address:' + until(lambda: find(FILES), '文件管理器未打开', 12)['address']
+    keys('m 1400 45')
+    file = Path.home() / 'flight.frames'
+    for width, height, x, y in ((880, 540, 280, 146), (1360, 760, 40, 46)):
+        hypr('--batch', f'dispatch resizewindowpixel exact {width} {height},{addr};dispatch movewindowpixel exact {x} {y},{addr}')
+        until(lambda: find(FILES)['size'] == [width, height], '窗口尺寸不符')
+        time.sleep(1.2)
+        for n in range(3):
+            for op in ('minimize', 'restore'):
+                # 同一次派发启动计时与动画。首帧延迟包括快照准备，不含启动 hyprctl 的时间。
+                before = time.monotonic()
+                reply = hypr('--batch', f'dispatch regulus:meter {mode} RG;dispatch regulus:{op} {addr}')
+                dispatch = (time.monotonic() - before) * 1000
+                assert reply.split() == ['ok', 'ok'], reply
+                time.sleep(.8)
+                assert hypr('dispatch', 'regulus:meter', file) == 'ok'
+                assert (find(FILES)['workspace']['name'] == 'special:minimized') == (op == 'minimize')
+                frames = [tuple(map(float, line.split())) for line in file.read_text().splitlines()]
+                assert frames, '没有采集到动画帧'
+                frames = [f for f in frames if f[0] - frames[0][0] <= 520]
+                assert len(frames) >= 2, '动画没有继续绘制'
+                print('TRACE ' + json.dumps([width, op, n, dispatch, frames]), flush=True)
+
+
+def main(mode):
+    env = dict(os.environ, REGULUS_CONFIG=str(BASE / 'config/hyprland.conf'))
+    p = sp.run([BASE / 'tools/lab', Path(__file__).resolve(), '--inside', mode], env=env,
+               stdout=sp.PIPE, stderr=sp.STDOUT, text=True, errors='replace', timeout=60)
+    traces = [json.loads(line[6:]) for line in p.stdout.splitlines() if line.startswith('TRACE ')]
+    if p.returncode or len(traces) != 12:
+        sys.exit(p.stdout[-2200:])
+    (BASE / f'.build/flight-{mode}.json').write_text(json.dumps(traces))
+    print('窗口   动作   轮  派发   首帧  变化/回调  间隔中位/P95/最长  >25ms  GPU 中位/P95/最长  （毫秒）')
+    stalled = []
+    for width, op, n, dispatch, frames in traces:
+        def summary(a):
+            a.sort()
+            return '/'.join(f'{a[i]:.1f}' for i in (len(a)//2, int(.95*len(a)), -1))
+        # 一个回调未必进入窗口绘制，也可能重复上一帧。计入末帧到预定终点的停顿。
+        changed = []
+        for f in frames:
+            assert len(f) == 5, '请用 compositor/build meter 重建计时插件'
+            if f[4] > f[3] and (not changed or f[3:] != changed[-1][3:]):
+                changed.append(f)
+        assert changed, '计时期间未检测到形变窗口'
+        ticks = [f[0] - frames[0][0] for f in changed]
+        gaps = [b - a for a, b in zip([0] + ticks, ticks + [520]) if b > a]
+        step = '收起' if op == 'minimize' else '还原'
+        print(f'{width:4}   {step}   {n+1} {dispatch:6.1f} {changed[0][0]:6.1f}   {len(changed):2}/{len(frames):<3}  {summary(gaps):>17} {sum(g>25 for g in gaps):5}  {summary([f[2]/1000 for f in changed]):>17}')
+        if max(gaps) > 100:
+            stalled.append(f'{width} {step} 第 {n+1} 轮停顿 {max(gaps):.1f} 毫秒')
+    if stalled:
+        sys.exit('，'.join(stalled))
+    print('通过  普通和大窗口各三轮收起和还原，形变连续')
+
+
+if __name__ == '__main__':
+    if sys.argv[1:2] == ['--inside']:
+        record(sys.argv[2])
+    elif sys.argv[1:] in ([], ['raw']):
+        main('raw' if sys.argv[1:] else 'flight')
+    else:
+        sys.exit(__doc__)

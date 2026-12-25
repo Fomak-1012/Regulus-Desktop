@@ -1,0 +1,26 @@
+#!/usr/bin/env python3
+"""由 fcitx5 libime 系统词库生成常用汉字读音表。用法：libime_pinyindict -d /usr/share/libime/sc.dict 词库.txt 后运行 tools/pinyin 词库.txt"""
+import collections
+import sys
+best={}
+for line in open(sys.argv[1],encoding='utf-8'):
+    p=line.rstrip('\n').split(' ')
+    if len(p)<2 or len(p[0])!=1 or "'" in p[1]: continue
+    try: w=float(p[2]) if len(p)>2 else 0
+    except ValueError: w=0
+    if p[0] not in best or w>best[p[0]][1]: best[p[0]]=(p[1],w)
+# GB2312 一级汉字覆盖日常名称
+level=set()
+for hi in range(0xb0,0xd8):
+    for lo in range(0xa1,0xff):
+        try: level.add(bytes([hi,lo]).decode('gb2312'))
+        except UnicodeDecodeError: pass
+g=collections.defaultdict(str)
+for c in sorted(level):
+    if c in best: g[best[c][0]]+=c
+print(len(level),sum(map(len,g.values())),len(g),file=sys.stderr)
+print('.pragma library')
+print('// 常用汉字读音，仅供搜索时按拼音匹配。由 fcitx5 libime 的系统词库整理。')
+if not g:
+    sys.exit('系统词库没有可用的读音')
+print('var table = "'+' '.join(k+v for k,v in sorted(g.items()))+'"')

@@ -1,0 +1,30 @@
+#!/bin/bash
+# 仅验证隔离总线服务和对话框生命周期，不采集音视频流。
+set -eu
+test "$REGULUS_LAB" = inside
+test "$WAYLAND_DISPLAY" = wayland-2
+pipewire >"$HOME/pipewire.log" 2>&1 &
+pw=$!
+trap 'kill "$pw" 2>/dev/null || :' EXIT
+sleep .55
+test -S "$XDG_RUNTIME_DIR/pipewire-0"
+gdbus introspect --session --dest org.freedesktop.portal.Desktop --object-path /org/freedesktop/portal/desktop > "$HOME/iface"
+grep -q 'org.freedesktop.portal.ScreenCast' "$HOME/iface"
+grep -q 'org.freedesktop.portal.FileChooser' "$HOME/iface"
+echo '独立 PipeWire、ScreenCast 和 FileChooser 接口就绪'
+python3 - <<'PY'
+from gi.repository import GLib,Gio
+import subprocess as sp,time,json
+bus=Gio.bus_get_sync(Gio.BusType.SESSION,None)
+portal='org.freedesktop.portal.Desktop'
+request=bus.call_sync(portal,'/org/freedesktop/portal/desktop','org.freedesktop.portal.FileChooser','OpenFile',
+    GLib.Variant('(ssa{sv})',('','Regulus 文件选择',{'modal':GLib.Variant('b',False)})),None,0,5000,None)
+try:
+    for _ in range(50):
+        if any('Regulus' in c['title'] for c in json.loads(sp.check_output(['hyprctl','-j','clients']))):break
+        time.sleep(.1)
+    else:raise AssertionError('没有出现测试文件窗口')
+    print('隔离 GTK 文件选择器已出现')
+finally:
+    bus.call_sync(portal,request.unpack()[0],'org.freedesktop.portal.Request','Close',None,None,0,5000,None)
+PY

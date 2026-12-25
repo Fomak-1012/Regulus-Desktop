@@ -1,0 +1,24 @@
+#!/bin/bash
+# 锁屏上的文字。只用 shell 内建命令，每次运行约一毫秒。
+#   look/lock date    日期
+#   look/lock power   电量与供电
+#   look/lock low     电量过低时的提示，平时为空
+sys=${REGULUS_LOCK_POWER:-/sys/class/power_supply}
+read_(){ local v=; [ -r "$1" ] && read -r v < "$1" || :; printf -v "$2" %s "$v"; }
+case ${1:-} in
+ date)
+  printf -v day '%(%u)T' -1
+  days=(日 一 二 三 四 五 六 日)
+  printf '%(%-m月%-d日)T 星期%s\n' -1 "${days[day]}" ;;
+ power|low)
+  for bat in "$sys"/BAT*; do [ -r "$bat/capacity" ] && break; done
+  read_ "$bat/capacity" level; read_ "$bat/status" state
+  [ -n "$level" ] || exit 0
+  mains=0; for a in "$sys"/A*/online; do read_ "$a" on; [ "$on" = 1 ] && mains=1; done
+  if [ "$1" = power ]; then
+    note=; [ "$mains" = 1 ] && note='已接电源  '; [ "$state" = Charging ] && note='正在充电  '
+    echo "$note$level%"
+  elif [ "$mains" = 0 ] && [ "$level" -le 15 ]; then
+    echo "电量仅剩 $level%，请连接电源"
+  fi ;;
+esac

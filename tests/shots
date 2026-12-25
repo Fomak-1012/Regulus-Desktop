@@ -1,0 +1,271 @@
+#!/usr/bin/python3
+"""受控场景的证据图。真实外壳、真实应用与真实输入，内容全部为合成样例，用户名为示例用户。
+
+  tests/shots 输出目录              全部分段
+  tests/shots 输出目录 base menus   指定分段
+画面固定为 2160×1350。base 与 tests/before 拍摄同一场景，窗口内容、大小与外观顺序相同。
+"""
+import json
+import os
+from pathlib import Path
+import subprocess as sp
+import sys
+import time
+
+sys.dont_write_bytecode = True
+sys.path[:0] = [str(Path(__file__).resolve().parent)]
+from common import BASE, chinese, copy, find, hypr, ime, keys, main, probe, put, run, shell, shot, start, state, until
+
+SEGMENTS = ('base', 'typing', 'menus', 'reading', 'capture', 'panels', 'system', 'icons')
+RUN = BASE / 'workflow/run'
+FILES, EDITOR, TERMINAL = 'org.gnome.Nautilus', 'org.gnome.TextEditor', 'org.regulus.Terminal'
+
+
+def place(name, x, y, w, h):
+    a = 'address:' + until(lambda: find(name), f'{name} 没有打开', 15)['address']
+    hypr('--batch', f'dispatch resizewindowpixel exact {w} {h},{a};dispatch movewindowpixel exact {x} {y},{a}')
+    until(lambda: find(name)['size'] == [w, h], '窗口尺寸没有生效')
+
+
+def files():
+    folder = Path.home() / '科研'
+    run('python3', BASE / 'tests/fixtures.py', folder)
+    marks = Path.home() / '.config/gtk-3.0/bookmarks'
+    marks.write_text(folder.as_uri() + ' 科研\n')
+    os.chdir(folder)
+    start('nautilus', folder)
+    place(FILES, 280, 146, 880, 540)
+    # 缩略图由文件管理器在后台生成
+    until(lambda: len(list(Path.home().glob('.cache/thumbnails/*/*.png'))) >= 2, '没有生成缩略图', 12)
+    time.sleep(.9)
+    return folder
+
+
+def check_lights(image):
+    """文件管理器的 GTK 标题栏在浮层借用键盘时也应保留颜色。"""
+    (x, y), (w, _) = (find(FILES)[k] for k in ('at', 'size'))
+    tones = [image.getpixel((round((x + w - 26 - i * 23) * 1.5), round((y + 26) * 1.5))) for i in range(3)]
+    expected = [(63, 102, 207), (111, 156, 242), (169, 200, 255)]
+    assert all(abs(a - b) <= 2 for dot, ref in zip(tones, expected) for a, b in zip(dot, ref)), tones
+
+
+def base():
+    shell({'dock': 'pin', 'top': 'pin', 'theme': 'light', 'terminal': 'original'})
+    files()
+    keys('m 962 550', 'w 200')
+    check_lights(shot('desktop-light'))
+    put('opaque', True)
+    time.sleep(1.2)
+    shot('desktop-flat')
+    put('opaque', False)
+    put('theme', 'dark')
+    time.sleep(1.6)
+    check_lights(shot('desktop-dark'))
+    keys('k super+c', 'w 1000')
+    shot('center-dark')
+    keys('k super+c', 'w 600', 'k super+space', 'w 500', 't keyan', 'w 800')
+    check_lights(shot('launcher-dark'))
+    return '与改造前同一场景：浅色与深色桌面、关闭模糊、控制中心、聚焦搜索'
+
+
+def typing():
+    shell({'dock': 'pin', 'theme': 'light', 'terminal': 'original'})
+    ime()
+    folder = files()
+    note = folder / '实验记录.txt'
+    note.write_text('样品 aurora-07 的三个峰位稳定。\n第二峰强度最高，约为第一峰的 1.41 倍。\n\n')
+    start('gnome-text-editor', '--standalone', note)
+    place(EDITOR, 48, 92, 700, 560)
+    run(RUN, 'terminal')
+    place(TERMINAL, 770, 150, 620, 520)
+    time.sleep(1.2)
+    keys('t ls', 'k enter', 'w 300', 't head -5 *.csv', 'k enter', 'w 400')
+    keys('m 300 520', 'c', 'w 300', 'k ctrl+end')
+    chinese()
+    keys('t shiyanjieguo', 'w 700')
+    shot('candidate-light')
+    keys('k space', 'w 300')
+    put('theme', 'dark')
+    time.sleep(1.6)
+    # 终端贴近程序坞，候选窗应翻到光标上方
+    place(TERMINAL, 770, 250, 620, 560)
+    keys('m 1100 700', 'c', 'w 200', *['k enter'] * 18, 'w 300')
+    chinese()
+    keys('t guangpu', 'w 700')
+    shot('candidate-dark')
+    return '亮色文稿与深色终端并列输入，候选窗跟随光标，终端底部自动翻到上方'
+
+
+def menus():
+    shell({'dock': 'pin', 'theme': 'light', 'terminal': 'original'})
+    folder = files()
+    start('gnome-text-editor', '--standalone', folder / '引用.bib')
+    place(EDITOR, 620, 230, 640, 480)
+    run(RUN, 'terminal')
+    place(TERMINAL, 90, 330, 560, 380)
+    time.sleep(.8)
+    keys('m 420 660', 'c', 'w 200', 'm 520 180', 'c', 'w 400')
+    # 系统菜单在按钮左侧，画面里能同时检查三枚按钮与菜单的键盘选中态。
+    keys('m 26 15', 'c', 'w 600', 'k down', 'w 250')
+    assert state()['menu'], '菜单没有打开'
+    check_lights(shot('menu'))
+    keys('k esc', 'w 200', 'k esc', 'w 300', 'm 1404 806', 'w 100', 'c right', 'w 500')
+    shot('menu-corner')
+    keys('k esc', 'w 300', 'k volup', 'w 80', 'k volup', 'w 80', 'k volup', 'w 400')
+    shot('hud-volume')
+    keys('k mute', 'w 450')
+    shot('hud-mute')
+    keys('k mute', 'w 1800', 'K alt', 'k tab', 'w 500')
+    shot('switcher')
+    keys('R alt', 'w 500', 'k super+tab', 'w 1100')
+    shot('overview')
+    keys('k super+tab', 'w 600')
+    return '系统菜单、右下角避让、音量提示、应用切换器与概览'
+
+
+def reading():
+    shell({'dock': 'pin', 'theme': 'light'})
+    folder = files()
+    for name, x, y in (('pdf', 675, 246), ('csv', 943, 354), ('image', 675, 354)):
+        keys(f'm {x} {y}', 'w 100', 'c', 'w 300', 'k space')
+        until(lambda: find('org.regulus.desk'), f'空格没有打开 {name} 预览')
+        time.sleep(1.1)
+        original = shot('quicklook-' + name)
+        if name == 'csv':
+            from common import changed
+            keys('k ctrl+equal', 'w 400')
+            region = [490, 290, 880, 590]
+            assert changed(original, shot(), region), '表格放大后内容没有变化'
+            keys('k ctrl+0', 'w 400')
+            assert not changed(original, shot(), region), '表格缩放复位后布局不同'
+        keys('k space', 'w 300')
+        until(lambda: not find('org.regulus.desk'), '再按空格没有收起预览')
+    # 论文：从第 4 页开始查找
+    probe(f"Bridge.send('preview', '{folder / '论文/峰形拟合方法.pdf'}')")
+    until(lambda: find('org.regulus.desk'), '论文没有打开')
+    time.sleep(1.4)
+    keys('m 720 420', *['k pagedown', 'w 220'] * 3, 'k ctrl+f', 'w 400', 't nm', 'k enter', 'w 900')
+    shot('paper-find')
+    return '从文件管理器选中后按空格预览 PDF、CSV 与图片，论文查找'
+
+
+def capture():
+    shell({'dock': 'pin', 'theme': 'light', 'clipboard': True})
+    folder = files()
+    copy('样品 aurora-07 在 579 nm 处出现主峰')
+    time.sleep(.4)
+    copy('import numpy as np\npeak = np.argmax(y)')
+    time.sleep(.4)
+    with open(folder / '样品图像.png', 'rb') as picture:
+        sp.run(['wl-copy', '-t', 'image/png'], stdin=picture, stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=4)
+    time.sleep(.6)
+    copy('10.1000/synthetic.2026')
+    time.sleep(.6)
+    keys('k super+shift+v', 'w 900')
+    shot('clipboard')
+    keys('k esc', 'w 400', 'k super+shift+s', 'w 900')
+    shot('capture-region')
+    keys('m 851 757', 'w 150', 'c', 'w 900', 'm 1318 700', 'w 200')
+    shot('capture-thumb')
+    keys('m 1318 800', 'w 150', 'c', 'w 1100')
+    until(lambda: find('org.regulus.desk'), '没有打开标注窗口')
+    a = find('org.regulus.desk')
+    x, y = a['at'][0] + a['size'][0] / 2, a['at'][1] + a['size'][1] / 2 + 26
+    keys('k a', f'm {x + 120} {y + 92}', 'd', f'g {x + 4} {y - 24} 300', 'u', 'w 200')
+    keys('k t', f'm {x + 84} {y + 112}', 'c', 'w 250', 't aurora-07', 'k ctrl+return', 'w 250')
+    keys('k m', f'm {x - 84} {y - 112}', 'd', f'g {x - 2} {y - 92} 300', 'u', 'w 300', f'm {x + 250} {y + 178}', 'w 300')
+    shot('capture-editor')
+    return '剪贴板历史、区域截图、缩略图、箭头文字与实色遮盖'
+
+
+def panels():
+    shell({'dock': 'pin', 'theme': 'light'})
+    files()
+    for kind in ('network', 'sound', 'battery', 'bluetooth', 'display', 'machine'):
+        probe(f"Desk.show('panel', {{kind: '{kind}'}})")
+        time.sleep(1.1)
+        shot('panel-' + kind)
+    keys('k esc', 'w 500', 'k super+c', 'w 1000')
+    shot('center-light')
+    keys('k super+c', 'w 500')
+    for title, body in (('拟合完成', 'aurora-07 三个峰位已收敛'), ('组会提醒', '15:00 光谱组会，会议室 3'), ('文稿已存储', '实验记录.txt')):
+        run('notify-send', '-a', '科研', title, body)
+        time.sleep(.3)
+    keys('k super+n', 'w 1100')
+    shot('notifications')
+    return '网络、声音、电池、蓝牙、显示器、硬件与通知中心，数据为合成样例'
+
+
+def system():
+    shell({'dock': 'pin', 'theme': 'light', 'terminal': 'original'})
+    folder = files()
+    (folder / '记录.txt').write_text('旧内容\n')
+    draft = folder / '草稿.txt'
+    draft.write_text('第二次观测的峰位没有漂移。\n')
+    start('gnome-text-editor', '--standalone', draft)
+    until(lambda: find(EDITOR), '编辑器没有打开', 12)
+    time.sleep(1)
+    keys('k ctrl+shift+s')
+    until(lambda: find('org.regulus.desk'), '存储面板没有出现')
+    time.sleep(.6)
+    copy('记录.txt')
+    keys('k ctrl+a', 'k ctrl+v', 'w 200', 'k enter', 'w 700')
+    shot('save-conflict')
+    keys('k enter', 'w 300', 'k esc', 'w 500')
+    put('theme', 'dark')
+    time.sleep(1.4)
+    keys('k super+grave')
+    until(lambda: find('org.regulus.Quick'), '快捷终端没有打开', 10)
+    time.sleep(1.4)
+    # 快捷终端由合成器启动，初始目录为隔离 HOME。
+    copy('cd ~/科研')
+    keys('k ctrl+shift+v', 'w 200', 'k enter', 'w 200', 't ls', 'k enter', 'w 300', 't head -8 *.csv', 'k enter', 'w 500')
+    shot('quick-terminal')
+    keys('k super+grave', 'w 700')
+    for page in ('appearance', 'battery', 'update'):
+        probe(f"Desk.settings('{page}')")
+        time.sleep(1.3)
+        shot('settings-' + page)
+    return '存储时重名、快捷终端，以及外观、电池、更新与恢复三页设置'
+
+
+def icons():
+    """各档图标按原始像素排列，浅色与深色底各一组。小尺寸另放大四倍，便于检查像素。"""
+    from PIL import Image, ImageDraw, ImageFont
+    look = BASE / 'share/icons/Regulus'
+    names = ['org.gnome.Nautilus', 'org.regulus.apps', 'com.mitchellh.ghostty', 'libreoffice-writer', 'libreoffice-calc', 'libreoffice-impress',
+             'org.gnome.TextEditor', 'org.gnome.Papers', 'org.regulus.preview', 'org.regulus.settings', 'org.gnome.Calendar', 'user-trash', 'folder', 'application-pdf', 'application-x-executable']
+    have = [(n, next((d for d in ('apps', 'mimetypes', 'places') if (look / '96' / d / f'{n}.png').is_file()), None)) for n in names]
+    lost = [n for n, d in have if not d]
+    have = [(n, d) for n, d in have if d]
+    sizes, gap = (16, 24, 48, 96), 34
+    font = ImageFont.truetype('/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc', 18)
+    width = 96 + len(have) * (96 + gap) + 20
+    rows = [(s, 1) for s in sizes] + [(16, 4), (24, 4)]
+    height = sum(s * k + gap for s, k in rows) + gap
+    sheet = Image.new('RGB', (width, height * 2))
+    pen = ImageDraw.Draw(sheet)
+    for half, (ground, ink) in enumerate((('#f4f5f7', '#4a4b50'), ('#1e1f22', '#c8c9ce'))):
+        y = half * height
+        pen.rectangle((0, y, width, y + height), fill=ground)
+        y += gap
+        for size, k in rows:
+            pen.text((18, y + size * k / 2 - 13), f'{size}' + (f' ×{k}' if k > 1 else ''), font=font, fill=ink)
+            for i, (name, kind) in enumerate(have):
+                art = Image.open(look / str(size) / kind / f'{name}.png').convert('RGBA')
+                art = art.resize((size * k, size * k), Image.NEAREST)
+                sheet.paste(art, (96 + i * (96 + gap) + (96 - size * k) // 2, y), art)
+            y += size * k + gap
+    sheet.save(Path(os.environ['REGULUS_SHOTS']) / 'icons.png')
+    return f'{len(have)} 个图标的 16、24、48、96 四档' + (f'，缺少 {lost}' if lost else '')
+
+
+if __name__ == '__main__':
+    if sys.argv[1:2] != ['--inside']:
+        if len(sys.argv) < 2 or sys.argv[1] in SEGMENTS:
+            sys.exit(__doc__.strip())
+        out = Path(sys.argv.pop(1)).resolve()
+        out.mkdir(parents=True, exist_ok=True)
+        os.environ['REGULUS_SHOTS'] = str(out)
+        os.environ['REGULUS_USER'] = 'demo'
+    sys.exit(main(__file__, SEGMENTS, globals()))

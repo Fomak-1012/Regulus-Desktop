@@ -1,0 +1,122 @@
+#!/usr/bin/python3
+"""在独立临时目录用 UNO 的本地命名管道验证四种格式。"""
+import hashlib
+import os
+from pathlib import Path
+import secrets
+import subprocess as sp
+import sys
+import tempfile
+import time
+from office import BASE,command, environment
+
+def cases(desktop,root):
+    import uno
+
+    def prop(name,value):
+        p = uno.createUnoStruct('com.sun.star.beans.PropertyValue')
+        p.Name = name
+        p.Value = value
+        return p
+
+    def load(url):
+        doc = desktop.loadComponentFromURL(url,'_blank',0,(prop("Hidden",True),))
+        assert doc is not None, url
+        return doc
+
+    def add_text(doc,kind,text):
+        if kind=='swriter':
+            doc.Text.String = text
+        elif kind=='scalc':
+            doc.Sheets.getByIndex(0).getCellByPosition(0,0).String = text
+        else:
+            page = doc.DrawPages.getByIndex(0)
+            shape = doc.createInstance('com.sun.star.drawing.TextShape')
+            size = uno.createUnoStruct('com.sun.star.awt.Size')
+            size.Width=16000
+            size.Height=2100
+            point = uno.createUnoStruct('com.sun.star.awt.Point')
+            point.X=1800
+            point.Y=1800 if text==initial else 5600
+            shape.setPosition(point)
+            shape.setSize(size)
+            page.add(shape)
+            shape.String = text
+
+    def verify(path,text):
+        pdf = sp.check_output(['pdftotext',str(path),'-'],text=True)
+        assert text in ''.join(pdf.split()),(path.name,repr(pdf))
+
+    initial, edited = "光谱实验甲", "光谱复测乙"
+    for suffix,kind,storage,export in (
+            ('pptx','simpress','Impress MS PowerPoint 2007 XML','impress_pdf_Export'),
+            ('docx','swriter','Office Open XML Text','writer_pdf_Export'),
+            ('xlsx','scalc','Calc Office Open XML','calc_pdf_Export'),
+            ('pdf','sdraw','draw_pdf_Export','draw_pdf_Export')):
+        def save(doc,dest,fmt):
+            doc.storeToURL(dest.as_uri(),(prop("FilterName",fmt),prop("Overwrite",True)))
+
+        first,second = [root/f'{n}.{suffix}' for n in ('first','second')]
+        doc = load('private:factory/'+kind)
+        add_text(doc,kind,initial)
+        save(doc,first,storage)
+        doc.close(True)
+        before = hashlib.sha256(first.read_bytes()).digest()
+        doc = load(first.as_uri())
+        preview = root/'verify.pdf'
+        save(doc,preview,export)
+        verify(preview,initial)
+        add_text(doc,kind,edited)
+        save(doc,second,storage)
+        doc.close(True)
+        assert before==hashlib.sha256(first.read_bytes()).digest()
+        doc = load(second.as_uri())
+        save(doc,preview,export)
+        doc.close(True)
+        verify(preview,edited)
+        print(suffix, "原稿打开、中文编辑、另存、重开副本、核对文字和原稿校验和均通过",flush=True)
+
+
+def test():
+    import uno
+    from com.sun.star.connection import NoConnectException
+    root = Path.home()
+    channel = 'pipe,name=regulustest'+secrets.token_hex(16)+';urp;'
+    svc = sp.Popen(command(root/'profile')+['--headless','--accept='+channel])
+    desktop = None
+    try:
+        local = uno.getComponentContext()
+        resolver = local.ServiceManager.createInstanceWithContext('com.sun.star.bridge.UnoUrlResolver',local)
+        for _ in range(80):
+            if svc.poll() is not None:
+                raise RuntimeError('LibreOffice 启动失败')
+            try:
+                context = resolver.resolve('uno:'+channel+'StarOffice.ComponentContext')
+                break
+            except NoConnectException:
+                time.sleep(.1)
+        else:
+            raise RuntimeError("LibreOffice 启动超时")
+        desktop = context.ServiceManager.createInstanceWithContext('com.sun.star.frame.Desktop',context)
+        cases(desktop,root)
+    finally:
+        if desktop:
+            desktop.terminate()
+        try:
+            svc.wait(timeout=5)
+        except sp.TimeoutExpired:
+            svc.terminate()
+            svc.wait(timeout=5)
+
+
+if __name__=='__main__':
+    if len(sys.argv)==1:
+        with tempfile.TemporaryDirectory() as tmp:
+            env={k:v for k,v in environment(True).items() if k in
+                 ('LD_LIBRARY_PATH','PYTHONPATH','URE_BOOTSTRAP')}
+            env.update(PATH='/usr/bin:/bin',HOME=tmp,LANG='C.UTF-8',TMPDIR=tmp,
+                       SAL_USE_VCLPLUGIN='svp', GIO_USE_VFS='local', XDG_RUNTIME_DIR=tmp,REGULUS_OFFICE_BASE=str(BASE))
+            sp.run(['dbus-run-session','--',sys.executable,str(Path(__file__).resolve()),tmp],
+                   env=env,cwd=tmp,check=True,timeout=90)
+    elif Path.home()==Path(sys.argv[1])==Path.cwd() and str(Path.home()).startswith('/tmp/'):
+        test()

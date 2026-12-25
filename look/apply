@@ -1,0 +1,356 @@
+#!/usr/bin/python3
+"""应用统一外观，只作用于本次 Regulus 会话。
+
+用法  look/apply light|dark [--reduced] [--still] [--plain] [--paper 壁纸]
+      look/apply auto     外壳启动之前使用，直接读取已保存的外观设置
+      look/apply off
+
+--plain 只让应用跟随深浅，不改变它们的主题、图标与字体。
+--paper 为锁屏备好同一张壁纸，并按时钟所在位置取色。
+
+所有内容写入运行目录，注销即消失。各步骤互相独立，失败只提示不中断。
+"""
+import json
+import os
+import shutil
+import signal
+import subprocess as sp
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+RUN = Path(os.environ.get('XDG_RUNTIME_DIR', ''))
+DESK = RUN / 'regulus'
+STORE = RUN / 'dconf-service/shm/regulus'
+TEST = os.getenv('REGULUS_TEST') == '1'
+ENV = ('XDG_DATA_DIRS', 'FONTCONFIG_FILE', 'PANGO_LANGUAGE', 'XCURSOR_THEME', 'XCURSOR_SIZE', 'GTK_IM_MODULE', 'QT_IM_MODULES')
+FACE = 'org/gnome/desktop/interface'
+FRAME = 'org/gnome/desktop/wm/preferences'
+# 只给出默认值，不加锁定。用户自己调整过图标大小时以用户的为准。
+SOFT = {'org/gnome/nautilus/icon-view': {'default-zoom-level': "'small-plus'"},
+        'org/gnome/nautilus/list-view': {'default-zoom-level': "'small'"},
+        # 自带文件对话框的应用（如文稿套件）首次打开时的大小与边栏宽度
+        'org/gtk/settings/file-chooser': {'window-size': '(880, 560)', 'sidebar-width': '180'},
+        'org/gtk/gtk4/settings/file-chooser': {'window-size': '(880, 560)', 'sidebar-width': '180'}}
+
+
+def atomic(path, data):
+    data = data if isinstance(data, bytes) else data.encode()
+    if path.is_file() and not path.is_symlink() and path.read_bytes() == data:
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        f.write(data)
+    os.replace(f.name, path)
+    return True
+
+
+def bus():
+    from gi.repository import Gio
+    return Gio.bus_get_sync(Gio.BusType.SESSION, None)
+
+
+def keys(mode, still):
+    dark = mode == 'dark'
+    return {
+        FACE: {
+            'color-scheme': "'prefer-dark'" if dark else "'prefer-light'",
+            'gtk-theme': "'Adwaita-dark'" if dark else "'Adwaita'",
+            'icon-theme': "'Regulus-Dark'" if dark and icons('Regulus-Dark') else "'Regulus'" if icons('Regulus') else "'Adwaita'",
+            'accent-color': "'blue'",
+            'cursor-theme': "'Adwaita'",
+            'cursor-size': '24',
+            'font-name': "'Inter Variable 9.75'",
+            'document-font-name': "'Inter Variable 10.5'",
+            'monospace-font-name': "'JetBrainsMono Nerd Font 10'",
+            'font-hinting': "'slight'",
+            'font-antialiasing': "'grayscale'",
+            'enable-animations': 'false' if still else 'true',
+            'overlay-scrolling': 'true',
+        },
+        FRAME: {'button-layout': "':minimize,maximize,close'"},
+    }
+
+
+def icons(name):
+    dirs = os.environ.get('XDG_DATA_DIRS', '/usr/local/share:/usr/share').split(':')
+    return any((Path(d) / 'icons' / name / 'index.theme').is_file() for d in dirs if d)
+
+
+def settings(mode, still, plain=False):
+    """会话设置库叠加在用户库之下，用锁定取得优先。
+
+    用户库仍是唯一可写层，应用自己的偏好照常保存。没有本会话环境变量的程序看不到叠加层，
+    因此同时登录的 GNOME 不受影响。
+    """
+    tool = shutil.which('dconf')
+    if not tool:
+        raise RuntimeError('缺少 dconf 命令，应用将沿用系统外观')
+    table = {} if mode == 'off' else keys(mode, still)
+    soft = {} if mode == 'off' or plain else SOFT
+    if plain and table:
+        table[FACE] = {k: v for k, v in table[FACE].items() if k in ('color-scheme', 'cursor-theme', 'cursor-size', 'enable-animations')}
+    with tempfile.TemporaryDirectory(dir=DESK) as temp:
+        temp = Path(temp)
+        (temp / 'db/locks').mkdir(parents=True)
+        (temp / 'db/00').write_text(''.join(
+            f'[{group}]\n' + ''.join(f'{k}={v}\n' for k, v in items.items()) for group, items in (table | soft).items()))
+        (temp / 'db/locks/00').write_text(''.join(f'/{g}/{k}\n' for g, items in table.items() for k in items))
+        sp.run([tool, 'compile', temp / 'out', temp / 'db'], check=True, timeout=3, stderr=sp.DEVNULL)
+        new = (temp / 'out').read_bytes()
+        if STORE.is_file() and STORE.read_bytes() == new:
+            return
+        STORE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        old = os.open(STORE, os.O_WRONLY) if STORE.is_file() else None
+        shutil.copyfile(temp / 'out', STORE.with_name('.regulus.new'))
+        os.replace(STORE.with_name('.regulus.new'), STORE)
+        if old is not None:                   # 与 dconf 服务一致：作废旧映射，读取方随即重新打开
+            os.pwrite(old, bytes(8), 0)
+            os.close(old)
+    if mode != 'off':
+        atomic(DESK / 'share/dconf/profile/user', 'user-db:user\nservice-db:shm/regulus\n')
+    from gi.repository import GLib
+    link = bus()
+    for group, items in keys('light', False).items():
+        link.emit_signal(None, '/ca/desrt/dconf/shm/regulus', 'ca.desrt.dconf.Writer', 'Notify',
+                         GLib.Variant('(sass)', (f'/{group}/', list(items), f'regulus-{os.getpid()}')))
+    link.flush_sync(None)
+
+
+def styles(mode, reduced):
+    """~/.config/gtk-*/gtk.css 由部署工具指向这里。文件不存在时 GTK 视为没有用户样式。"""
+    for name in ('gtk4.css', 'gtk3.css'):
+        source = HERE / name
+        if mode == 'off':
+            (DESK / name).unlink(missing_ok=True)
+            continue
+        text = source.read_text().replace('@LOOK@', HERE.as_uri())
+        parts = text.split('/* @REDUCED@ */')
+        if name == 'gtk3.css':                # GTK3 没有媒体查询，深浅变量分段存放
+            light, dark = parts[0].split('/* @DARK@ */')[0], parts[0].split('/* @DARK@ */')[1]
+            head, body = (dark if mode == 'dark' else light), parts[0].split('/* @RULES@ */')[1]
+            text = head.split('/* @RULES@ */')[0] + body
+        else:
+            text = parts[0] + (parts[1] if reduced and len(parts) > 1 else '')
+        atomic(DESK / name, text)
+
+
+def candidates(mode, reduced):
+    """候选窗。只覆盖外观几项，其余配置沿用用户目录。底板由合成器玻璃绘制，缺少插件时改用自带底板的一套。"""
+    folder = DESK / 'fcitx5/conf'
+    if mode == 'off':
+        (folder / 'classicui.conf').unlink(missing_ok=True)
+    else:
+        for source in sorted((HERE / 'fcitx').glob('Regulus-*')):
+            link = DESK / 'share/fcitx5/themes' / source.name
+            if not (link.is_symlink() and link.readlink() == source):
+                link.parent.mkdir(parents=True, exist_ok=True)
+                link.unlink(missing_ok=True)
+                link.symlink_to(source)
+        glass = os.getenv('REGULUS_GLASS') == '1' and not reduced
+        theme = ('Regulus-Dark' if mode == 'dark' else 'Regulus-Light') + ('' if glass else '-Plain')
+        changed = atomic(folder / 'classicui.conf', (HERE / 'fcitx/classicui.conf').read_text().replace('@THEME@', theme))
+        if not changed:
+            return
+    from gi.repository import Gio, GLib
+    link = bus()
+    held = link.call_sync('org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus', 'NameHasOwner',
+                          GLib.Variant('(s)', ('org.fcitx.Fcitx5',)), None, Gio.DBusCallFlags.NONE, 500, None).unpack()[0]
+    if held:
+        link.call_sync('org.fcitx.Fcitx5', '/controller', 'org.fcitx.Fcitx.Controller1', 'ReloadAddonConfig',
+                       GLib.Variant('(s)', ('classicui',)), None, Gio.DBusCallFlags.NO_AUTO_START, 800, None)
+
+
+def frames(mode, reduced):
+    """合成器插件绘制的标题栏与候选窗底板随外观切换。"""
+    here = os.getenv('HYPRLAND_INSTANCE_SIGNATURE')
+    if not here or not (RUN / 'hypr' / here / '.socket.sock').exists():
+        return
+    tone = 2 if mode == 'dark' else 1
+    want = []
+    if os.getenv('REGULUS_FRAME') == '1':
+        want.append(f'keyword plugin:regulus-frame:dark {int(mode == "dark")}')
+    if os.getenv('REGULUS_GLASS') == '1':
+        want.append(f'keyword plugin:regulus-glass:popup {0 if reduced or mode == "off" else tone}')
+    if want:
+        sp.run(['hyprctl', '--batch', '; '.join(want)], check=True, timeout=3, stdout=sp.DEVNULL)
+
+
+def alone():
+    """同一用户没有其他图形会话时，才把变量交给共用的服务管理器。"""
+    from gi.repository import Gio, GLib
+    link = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+
+    def call(path, face, method, args):
+        return link.call_sync('org.freedesktop.login1', path, face, method, args, None,
+                              Gio.DBusCallFlags.NO_AUTO_START, 500, None).unpack()
+
+    mine = os.getenv('XDG_SESSION_ID', '')
+    for sid, uid, _, _, path in call('/org/freedesktop/login1', 'org.freedesktop.login1.Manager', 'ListSessions', None)[0]:
+        if uid != os.getuid() or sid == mine:
+            continue
+        info = call(path, 'org.freedesktop.DBus.Properties', 'GetAll', GLib.Variant('(s)', ('org.freedesktop.login1.Session',)))[0]
+        if info['Type'] in ('wayland', 'x11') and info['Class'] == 'user' and info['State'] != 'closing':
+            return False
+    return True
+
+
+def renew():
+    """门户只在启动时读取一次环境。已被提前拉起的进程在这里结束，下次使用时由总线按新环境启动。"""
+    from gi.repository import Gio, GLib
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    for name in ('org.freedesktop.portal.Desktop', 'org.freedesktop.impl.portal.desktop.gtk'):
+        try:
+            pid = bus.call_sync('org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus', 'GetConnectionUnixProcessID',
+                                GLib.Variant('(s)', (name,)), None, Gio.DBusCallFlags.NONE, 1000, None).unpack()[0]
+        except GLib.Error:
+            continue        # 没有运行
+        os.kill(pid, signal.SIGTERM)
+
+
+def publish(mode):
+    """由总线或 systemd 拉起的程序（文件管理器、门户）也要读到同一组变量。"""
+    if not TEST and os.getenv('REGULUS_LIVE') != '1':
+        return
+    if not TEST and not alone():
+        print('检测到同一用户的另一个图形会话，服务环境保持不变，按需启动的应用可能沿用系统外观')
+        return
+    note = DESK / 'environment.json'          # 接管之前的取值，注销时原样放回
+    if mode == 'off':
+        if not note.is_file():
+            return
+        before = json.loads(note.read_text())
+        neutral = {'FONTCONFIG_FILE': '/etc/fonts/fonts.conf', 'XDG_DATA_DIRS': os.getenv('REGULUS_DATA_DIRS') or '/usr/local/share:/usr/share'}
+        sp.run(['dbus-update-activation-environment', *[f"{k}={before.get(k) or neutral.get(k, '')}" for k in ENV]], check=True, timeout=3)
+        if not TEST:
+            sp.run(['systemctl', '--user', 'unset-environment', *ENV], check=True, timeout=3)
+        note.unlink()
+        renew()
+        return
+    first = not note.is_file()
+    if first:
+        text = '' if TEST else sp.run(['systemctl', '--user', 'show-environment'], capture_output=True, text=True, check=True, timeout=3).stdout
+        pairs = (line.split('=', 1) for line in text.splitlines() if '=' in line)
+        atomic(note, json.dumps({k: v for k, v in pairs if k in ENV}))
+    present = [k for k in ENV if k in os.environ]
+    sp.run(['dbus-update-activation-environment', *([] if TEST else ['--systemd']), *present], check=True, timeout=3)
+    if first:
+        renew()
+
+
+def panel(mode):
+    """外壳缺席时由会话总线启动转交进程，应用仍能打开与存储文件。登记只写在运行目录。"""
+    name = 'org.freedesktop.impl.portal.desktop.regulus'
+    note = RUN / 'dbus-1/services' / f'{name}.service'
+    if mode == 'off':
+        note.unlink(missing_ok=True)
+        return
+    atomic(note, f'[D-BUS Service]\nName={name}\nExec=/usr/bin/env PYTHONPATH={HERE.parent} PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -W ignore -m system.chooser\n')
+
+
+def lock(paper):
+    """锁屏素材写成五行：壁纸、底色、时钟主体、时钟背光边、头像。session lock 逐行读取。"""
+    import colorsys
+    paper = Path(paper).resolve(strict=True)
+    # 锁屏的文字是白色的，自带壁纸一律用夜空版
+    if paper == HERE.parent / 'shell/art/day.jpg':
+        paper = paper.with_name('night.jpg')
+    note, face = DESK / 'lock', DESK / 'face.png'
+    mark = f'{paper}\n'
+    own = Path.home() / '.face'
+    if not own.is_file() and not face.is_file():
+        portrait(face)
+    face = own if own.is_file() else face
+    if note.is_file() and note.read_text().startswith(mark) and note.stat().st_mtime > paper.stat().st_mtime and note.read_text().endswith(f'{face}\n'):
+        return
+    import gi
+    gi.require_version('GdkPixbuf', '2.0')
+    from gi.repository import GdkPixbuf
+    small = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(paper), 60, 40, False)
+    data, row, step = small.get_pixels(), small.get_rowstride(), small.get_n_channels()
+
+    def mean(x0, x1, y0, y1):
+        spots = [data[y * row + x * step:y * row + x * step + 3] for y in range(y0, y1) for x in range(x0, x1)]
+        return [sum(p[i] for p in spots) / len(spots) / 255 for i in range(3)]
+
+    def paint(rgb, alpha=None):
+        body = ', '.join(str(round(max(0, min(1, v)) * 255)) for v in rgb)
+        return f'rgb({body})' if alpha is None else f'rgba({body}, {alpha})'
+    hue, light, rich = colorsys.rgb_to_hls(*mean(22, 38, 4, 12))
+    rich = 0 if rich < .06 else min(.8, rich)
+    tint, shade = colorsys.hls_to_rgb(hue, .75 + .13 * light, rich), colorsys.hls_to_rgb(hue, light * .5, rich)
+    atomic(note, mark + f'{paint(mean(0, 60, 0, 40))}\n{paint(tint, .93)}\n{paint(shade, .75)}\n{face}\n')
+
+
+def portrait(path):
+    """没有头像文件时使用的中性人像。"""
+    import cairo
+    side = 192
+    image = cairo.ImageSurface(cairo.FORMAT_ARGB32, side, side)
+    c = cairo.Context(image)
+    wash = cairo.LinearGradient(0, 0, 0, side)
+    wash.add_color_stop_rgb(0, .69, .71, .74)
+    wash.add_color_stop_rgb(1, .49, .51, .55)
+    c.set_source(wash)
+    c.paint()
+    c.set_source_rgb(1, 1, 1)
+    c.arc(side / 2, side * .4, side * .165, 0, 7)
+    c.fill()
+    c.save()
+    c.translate(side / 2, side * .98)
+    c.scale(side * .32, side * .335)
+    c.arc(0, 0, 1, 0, 7)
+    c.restore()
+    c.fill()
+    image.write_to_png(str(path))
+
+
+def saved():
+    """会话启动时外壳尚未就绪，按同一份设置给出相同的参数。"""
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(HERE.parent))
+    from system.preferences import defaults, valid
+    info = defaults()
+    try:
+        own = json.loads((Path(os.getenv('XDG_STATE_HOME') or Path.home() / '.local/state') / 'regulus/settings.json').read_text())
+        info |= own if valid(own) else {}
+    except (OSError, ValueError):
+        pass
+    dark = info['theme'] == 'dark' or info['theme'] == 'auto' and not 7 <= time.localtime().tm_hour < 19
+    paper = info['wallpaper'] if info['wallpaper'] and Path(info['wallpaper']).is_file() else str(HERE.parent / 'shell/art' / ('night.jpg' if dark else 'day.jpg'))
+    return ['dark' if dark else 'light', *['--reduced'] * info['opaque'], *['--still'] * info['still'], *['--plain'] * (not info['clients']), '--paper', paper]
+
+
+def main(args):
+    if args == ['auto']:
+        args = saved()
+    paper = args.pop(args.index('--paper') + 1) if '--paper' in args[:-1] else None
+    if paper:
+        args.remove('--paper')
+    reduced, still, plain = '--reduced' in args, '--still' in args, '--plain' in args
+    modes = [a for a in args if not a.startswith('--')]
+    if len(modes) != 1 or modes[0] not in ('light', 'dark', 'off') or set(args) - {modes[0], '--reduced', '--still', '--plain'}:
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    mode = modes[0]
+    if not RUN.is_dir() or RUN.stat().st_uid != os.getuid():
+        print('未找到本用户的运行目录，外观保持不变', file=sys.stderr)
+        return 1
+    DESK.mkdir(mode=0o700, exist_ok=True)
+    failed = 0
+    for title, step in (('设置库', lambda: settings(mode, still, plain)), ('界面样式', lambda: styles('off' if plain else mode, reduced)),
+                        ('候选窗', lambda: candidates(mode, reduced)), ('窗口框架', lambda: frames(mode, reduced)),
+                        ('文件面板', lambda: panel(mode)), ('服务环境', lambda: publish(mode)), ('锁屏素材', lambda: paper and lock(paper))):
+        try:
+            step()
+        except Exception as error:
+            failed += 1
+            print(f'{title}未能更新，其余部分不受影响：{error}', file=sys.stderr)
+    return 1 if failed else 0
+
+
+if __name__ == '__main__':
+    os.umask(0o077)
+    sys.exit(main(sys.argv[1:]))

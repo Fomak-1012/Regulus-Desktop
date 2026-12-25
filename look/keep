@@ -1,0 +1,47 @@
+#!/usr/bin/python3
+"""把会话中改动过的输入法设置存回用户目录。
+
+用法  look/keep              会话结束时执行
+      look/keep 命令 参数…    运行设置程序，关闭后立即存回
+
+外观一项只属于本次会话，不存回。内容相同的文件不改写，改写前保留一份同名 .before-regulus。
+"""
+import os
+import shutil
+import subprocess as sp
+import sys
+from pathlib import Path
+
+desk = Path(os.environ['XDG_RUNTIME_DIR']) / 'regulus/fcitx5'
+own = Path(os.getenv('XDG_CONFIG_HOME') or Path.home() / '.config') / 'fcitx5'
+SKIP = {'conf/classicui.conf', 'conf/cached_layouts'}
+
+
+def keep():
+    if not desk.is_dir() or own.is_symlink():
+        return 0
+    count = 0
+    for file in sorted(desk.rglob('*')):
+        name = str(file.relative_to(desk))
+        if name in SKIP or file.is_symlink() or not file.is_file() or not file.stat().st_size:
+            continue
+        target = own / name
+        if target.is_symlink() or (target.is_file() and target.read_bytes() == file.read_bytes()):
+            continue
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        copy = target.with_name(target.name + '.before-regulus')
+        if target.is_file() and not copy.exists():
+            shutil.copy2(target, copy)
+        fresh = target.with_name('.' + target.name + '.new')
+        shutil.copyfile(file, fresh)
+        os.replace(fresh, target)
+        count += 1
+    return count
+
+
+if __name__ == '__main__':
+    os.umask(0o077)
+    if len(sys.argv) > 1:
+        sp.run(sys.argv[1:])
+    if n := keep():
+        print(f'已存回 {n} 项输入法设置')

@@ -1,0 +1,22 @@
+#!/bin/bash
+# 在隔离合成器中拍摄受控场景。同一脚本用于改造前后，输出目录由第一个参数给出。
+set -eu
+test "$REGULUS_LAB" = inside
+out=$1; shift; mkdir -p "$out"
+python3 tests/fixtures.py "$HOME/科研" 2>/dev/null
+mkdir -p "$HOME/.config/gtk-3.0"; printf 'file://%s 科研\n' "$HOME/%E7%A7%91%E7%A0%94" >"$HOME/.config/gtk-3.0/bookmarks"
+shell=${REGULUS_SHELL:-$REGULUS_HOME}
+export REGULUS_HOME=$shell
+quickshell -p "$shell/shell" >"$HOME/shell.log" 2>&1 & pid=$!
+finish(){ kill "$pid" 2>/dev/null || :; wait "$pid" 2>/dev/null || :; grep -iE 'error|warn' "$HOME/shell.log" | head -12 || :; }
+trap finish EXIT
+sleep 1.4; hyprctl dismissnotify >/dev/null
+shot(){ timeout 4 grim -o RG "$out/$1.png"; }
+bridge(){ "$shell/bridge.py" "$1"; }
+bridge 'test {"key":"theme","value":"light"}'; bridge 'test {"key":"dock","value":"pin"}'
+nautilus "$HOME/科研" >"$HOME/nautilus.log" 2>&1 &
+for i in {1..60}; do hyprctl clients | grep -q 'class: org.gnome.Nautilus' && break; sleep .1; done
+hyprctl dispatch setfloating active >/dev/null; hyprctl dispatch resizeactive exact 880 540 >/dev/null; hyprctl dispatch centerwindow >/dev/null; hyprctl dispatch moveactive 0 -14 >/dev/null
+sleep 1.2; shot desktop-light
+bridge 'test {"key":"theme","value":"dark"}'; sleep .4; bridge center; sleep .9; shot center-dark
+bridge center; sleep .4; bridge launcher; sleep .4; wtype 科研 2>/dev/null || :; sleep .7; shot launcher-dark

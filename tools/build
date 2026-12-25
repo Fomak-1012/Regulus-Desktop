@@ -1,0 +1,49 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+base=$PWD/.build
+mkdir -p "$base"/{pkg,root,runtime}
+# 在本地生成读音表，不把 libime 词库放进源码仓库。
+(
+    tmp=$(mktemp -d "$base/pinyin.XXXXXXXX")
+    trap 'rm -rf -- "$tmp"' EXIT
+    libime_pinyindict -d /usr/share/libime/sc.dict "$tmp/dict.txt"
+    tools/pinyin "$tmp/dict.txt" > "$tmp/readings.js"
+    mv "$tmp/readings.js" shell/core/readings.js
+)
+# 在构建目录渲染多种尺寸，保留源码树中开发者额外放置的图标。
+tools/icons "$base/icons"
+cp -R "$base/icons/." share/icons/
+cd "$base"
+if [ ! -d qs-src ]; then
+    git clone --depth 1 --branch v0.3.2 https://git.outfoxxed.me/quickshell/quickshell.git qs-src
+fi
+test "$(git -C qs-src rev-parse HEAD)" = 4f508be500dea6e5732cc3d50382a0048b17e7b1
+git -C qs-src diff --quiet HEAD
+(
+ cd pkg
+ while read -r package version file digest; do
+    if ! test -f "$file"; then
+        apt-get download "$package=$version"
+    fi
+    echo "$digest  $file" | sha256sum --check -
+    dpkg-deb -x "$file" ../root
+ done < ../../tools/ubuntu.lock
+)
+lib=$base/root/usr/lib/x86_64-linux-gnu
+for l in libEGL libgbm; do ln -sfn "/usr/lib/x86_64-linux-gnu/$l.so.1" "$lib/$l.so"; done
+export PKG_CONFIG_PATH=$lib/pkgconfig
+sed -i "s|^prefix=/usr$|prefix=$base/root/usr|" "$PKG_CONFIG_PATH"/{gbm,egl}.pc
+export CPATH="$base/root/usr/include"
+export LIBRARY_PATH="$lib"
+cmake -S qs-src -B qs-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS_RELEASE="-O1 -DNDEBUG" \
+  -DCMAKE_INSTALL_PREFIX="$base/runtime" -DDISTRIBUTOR=Regulus -DUSE_JEMALLOC=OFF -DCRASH_HANDLER=OFF -DX11=OFF -DI3=OFF \
+  -DSERVICE_PAM=OFF -DSERVICE_POLKIT=OFF -DSERVICE_GREETD=OFF -DSERVICE_MPRIS=OFF -DWAYLAND_SESSION_LOCK=OFF \
+  -DSERVICE_STATUS_NOTIFIER=ON -DNETWORK=OFF -DBLUETOOTH=OFF
+nice -n 12 cmake --build qs-build -j2
+cmake --install qs-build
+install -Dm755 root/usr/bin/hyprlock runtime/bin/hyprlock
+install -Dm755 root/usr/bin/hyprland-dialog runtime/bin/hyprland-dialog
+install -Dm755 -t runtime/bin root/usr/bin/wl-copy root/usr/bin/wl-paste
+runtime/bin/quickshell --version
+../tools/lab-build

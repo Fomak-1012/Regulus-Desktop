@@ -1,0 +1,10 @@
+#!/bin/bash
+set -eu
+cd "$(dirname "$0")/../.build"
+cc -shared -fPIC ../tools/lab-host.c -o lab-host.so -ldl
+for name in "pointer wlr-virtual-pointer" "keyboard virtual-keyboard"; do
+ set -- $name
+ wayland-scanner client-header "../tests/$2-unstable-v1.xml" "$1.h"
+ wayland-scanner private-code "../tests/$2-unstable-v1.xml" "$1.c"
+done
+cc -O1 -Wall -I. ../tests/input.c pointer.c keyboard.c -lwayland-client -lxkbcommon -lm -o lab-input

@@ -1,0 +1,57 @@
+#!/usr/bin/python3
+"""只读核对当前内核和临时加载条件。不会提权、签名或加载模块。"""
+import hashlib
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+
+
+def read(path):
+    try:
+        return Path(path).read_text().strip()
+    except OSError:
+        return ''
+
+
+def field(module, key):
+    return subprocess.check_output(['/usr/sbin/modinfo', '-F', key, module], text=True).strip()
+
+
+def main():
+    if os.geteuid() == 0 or len(sys.argv) > 2:
+        sys.exit('请由桌面用户运行 kernel/plan [已签名的模块文件]')
+    version = os.uname().release
+    build = Path(__file__).resolve().parents[1] / '.build/kernel' / version
+    module = Path(sys.argv[1]).resolve() if len(sys.argv) == 2 else build / 'regulus_frame.ko'
+    pulse = Path('/sys/kernel/regulus_frame/pulse_ms')
+    print('内核', version, '锁定模式', read('/sys/kernel/security/lockdown') or '未知')
+    print('主机模块', '已加载' if pulse.exists() else '未加载')
+    if pulse.exists():
+        print('授权 UID', pulse.stat().st_uid, '本次请求剩余毫秒', read(pulse) or '不可读')
+        print('管理员卸载命令  /usr/sbin/rmmod regulus_frame')
+    if not module.is_file():
+        sys.exit('缺少模块，请先在项目根目录运行 make -C kernel')
+    if field(module, 'name') != 'regulus_frame' or field(module, 'vermagic').split(' ')[0] != version:
+        sys.exit('模块名或内核版本不符，请重新构建并验证')
+    print('模块', module)
+    print('SHA256', hashlib.sha256(module.read_bytes()).hexdigest())
+    signer = field(module, 'signer')
+    print('签名者', signer or '未签名')
+    if not signer:
+        print('主机试用前须由管理员使用内核已信任的证书签名。虚拟机测试无需签名。')
+    elif read('/proc/sys/kernel/modules_disabled') != '0':
+        print('内核未确认允许加载模块。')
+    elif not pulse.exists():
+        print('签名是否受信任由内核判定。管理员临时加载命令如下。')
+        print(shlex.join(['/usr/sbin/insmod', str(module), f'uid={os.getuid()}']))
+        print('管理员卸载命令  /usr/sbin/rmmod regulus_frame')
+    print('仅当前启动有效。桌面请求期间将申请全局 CPU 退出延迟上限 500 微秒。')
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, subprocess.SubprocessError) as error:
+        sys.exit(f'无法检查模块 {error}')

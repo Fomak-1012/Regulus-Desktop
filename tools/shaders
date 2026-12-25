@@ -1,0 +1,5 @@
+#!/bin/bash
+# 把 QML 着色器编译为 Quickshell 可直接加载的 qsb。
+set -eu
+cd "$(dirname "$0")/../shell"
+for f in */*.frag; do /usr/lib/qt6/bin/qsb --glsl "300 es,150" -o "${f%.frag}.qsb" "$f" 2> >(grep -v ld.so >&2) & done; wait
